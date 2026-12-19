@@ -10,8 +10,6 @@ public sealed class SourceError : Exception
     public IReadOnlyDictionary<string, string> Params { get; }
     public int? Status { get; }
     public string? Url { get; }
-    // 仅宿主能绑定真实读取，不能从插件的错误 JSON 反序列化验证权限。
-    public SiteVerification? Verification { get; init; }
     public IReadOnlyDictionary<string, string> Diagnostics { get; }
 
     public SourceError(
@@ -451,9 +449,6 @@ public sealed record WorkDetail(
 
 public sealed record PageTransform(string Type, int Segments);
 
-// 仅在本次章节读取期间使用，限制延迟图片标识只能交给生成它的原站脚本。
-public sealed record ChapterImageOrigin(string Source, string Script, string WorkId, string ChapterId);
-
 public sealed record ChapterPage(
     int Index,
     string? Url,
@@ -462,11 +457,7 @@ public sealed record ChapterPage(
     IReadOnlyList<string> Fallbacks,
     int? Width,
     int? Height,
-    PageTransform? Transform)
-{
-    [System.Text.Json.Serialization.JsonIgnore]
-    public ChapterImageOrigin? Origin { get; init; }
-}
+    PageTransform? Transform);
 
 public sealed record TextChapterData(string Title, IReadOnlyList<string> Paragraphs)
 {

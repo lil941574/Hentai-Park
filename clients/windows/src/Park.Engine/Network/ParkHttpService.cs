@@ -14,12 +14,7 @@ public sealed record ParkHttpResponse(
     int Status,
     IReadOnlyDictionary<string, string> Headers,
     string Body,
-    string FinalUrl)
-{
-    // 仅供宿主验证页沿用原请求身份；不经桥交给插件。
-    internal string? UserAgent { get; init; }
-    internal bool CrossedOrigin { get; init; }
-}
+    string FinalUrl);
 
 /// <summary>
 /// Secure native HTTP client aligned with SOURCE_API.md & WEB_PLUGIN_HOST.md:
@@ -323,11 +318,7 @@ public sealed class ParkHttpService : IDisposable
                         ? Convert.ToBase64String(rawBytes)
                         : DecodeResponseText(rawBytes, resp.Content.Headers.ContentType?.CharSet);
 
-                    return new ParkHttpResponse(code, headersOut, bodyOut, currentUri.AbsoluteUri)
-                    {
-                        UserAgent = req.Headers.TryGetValues("User-Agent", out var agents) ? agents.FirstOrDefault() : null,
-                        CrossedOrigin = crossedOrigin
-                    };
+                    return new ParkHttpResponse(code, headersOut, bodyOut, currentUri.AbsoluteUri);
                 }
             }
             throw new SourceError("NETWORK", "网络请求异常中止");
@@ -344,22 +335,10 @@ public sealed class ParkHttpService : IDisposable
         int maxBytes,
         CancellationToken ct, bool followRedirects = true)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
-        var token = timeoutCts.Token;
-        try
-        {
-            using var response = await OpenMediaAsync(HttpMethod.Get, uri, headers, token, followRedirects).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = ((int)response.StatusCode).ToString() }, status: (int)response.StatusCode);
-            return await ReadBoundedBytesAsync(response.Content, maxBytes, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new SourceError("TIMEOUT", "{host}: 连接超时",
-                new Dictionary<string, string> { ["host"] = uri.Host },
-                diagnostics: new Dictionary<string, string> { ["host"] = uri.Host, ["transport"] = "native", ["reason"] = "RECEIVE_TIMEOUT" });
-        }
+        using var response = await OpenMediaAsync(HttpMethod.Get, uri, headers, ct, followRedirects).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = ((int)response.StatusCode).ToString() }, status: (int)response.StatusCode);
+        return await ReadBoundedBytesAsync(response.Content, maxBytes, ct).ConfigureAwait(false);
     }
 
     internal async Task<HttpResponseMessage> OpenMediaAsync(HttpMethod method, Uri uri,
@@ -376,8 +355,7 @@ public sealed class ParkHttpService : IDisposable
                 throw new SourceError("BLOCKED", "仅允许公网 HTTPS 443 媒体地址");
             var invoker = GetOrCreateSharedInvoker();
             using var req = new HttpRequestMessage(method, currentUri);
-            if (!currentHeaders.ContainsKey("User-Agent"))
-                req.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
+            req.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
             foreach (var (k, v) in currentHeaders)
                 req.Headers.TryAddWithoutValidation(k, v);
 

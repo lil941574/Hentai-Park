@@ -11,7 +11,6 @@ import AppKit
 
 private struct PrivacyObscuredKey: EnvironmentKey { static let defaultValue = false }
 private struct CoverBlurKey: EnvironmentKey { static let defaultValue = false }
-private struct DataSavingModeKey: EnvironmentKey { static let defaultValue = DataSavingMode.off }
 #if os(iOS)
 private struct WindowSceneIdentifierKey: EnvironmentKey { static let defaultValue: String? = nil }
 private extension EnvironmentValues {
@@ -22,10 +21,6 @@ private extension EnvironmentValues {
 }
 #endif
 extension EnvironmentValues {
-    var dataSavingMode: DataSavingMode {
-        get { self[DataSavingModeKey.self] }
-        set { self[DataSavingModeKey.self] = newValue }
-    }
     var blurCovers: Bool {
         get { self[CoverBlurKey.self] }
         set { self[CoverBlurKey.self] = newValue }
@@ -320,7 +315,6 @@ struct ParkApp: App {
                     LibraryWindow(access: access, group: $group, destination: $destination)
                         .environment(\.blurCovers, settings.blurCovers == true)
                         .environment(\.autoTranslateContent, settings.autoTranslateContent == true)
-                        .environment(\.dataSavingMode, settings.savingMode)
                         .environment(\.privacyObscured,hide)
                         .opacity(hide ? 0 : 1).accessibilityHidden(hide).allowsHitTesting(!hide)
                 }
@@ -627,9 +621,7 @@ private enum LibraryDestination {
                     }
                 }
             }
-            .navigationTitle(access.tr(labels[group]))
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarHidden(false)
+            .navigationBarHidden(true)
         }.navigationViewStyle(.stack)
         #else
         if destination != nil { detail(showBack: true) }
@@ -637,33 +629,16 @@ private enum LibraryDestination {
         #endif
     }
 
-    private func discoveryAction(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: icon).font(.title3).foregroundColor(.accentColor)
-                Text(access.tr(title)).font(.subheadline).multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-    }
-
     @ViewBuilder private func section(_ index: Int) -> some View {
         if index == 3 {
             List {
-                Section {
-                    Button { destination = .settings } label: { Label(access.tr("应用设置"), systemImage: "gearshape") }
-                    Button { destination = .manageSites } label: { Label(access.tr("站点管理"), systemImage: "globe") }
-                    Button { destination = .localTavern } label: { Label(access.tr("角色卡与世界书"), systemImage: "person.text.rectangle") }
-                }
-                Section {
-                    Toggle(isOn: Binding(get: { access.privacy?.incognito == true }, set: { enabled in
-                        Task { await access.setIncognito(enabled) }
-                    })) { Label(access.tr("无痕模式"), systemImage: "eye.slash") }
-                    .disabled(access.busy)
-                    if access.failed { Text(access.tr("保存失败，请重试")) }
-                }
+                Button(access.tr("应用设置")) { destination = .settings }
+                Button(access.tr("站点管理")) { destination = .manageSites }
+                Button(access.tr("角色卡与世界书")) { destination = .localTavern }
+                Toggle(access.tr("无痕模式"), isOn: Binding(get: { access.privacy?.incognito == true }, set: { enabled in
+                    Task { await access.setIncognito(enabled) }
+                })).disabled(access.busy)
+                if access.failed { Text(access.tr("保存失败，请重试")) }
             }
         } else if model.failed {
             Text(access.tr("加载失败"))
@@ -707,21 +682,15 @@ private enum LibraryDestination {
                     Button(access.tr("重试")) { downloads.refresh(); retry += 1 }
                 }
                 if index == 0 {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilityCategory ? 156 : 86))], spacing: 16) {
-                        discoveryAction("搜索", "magnifyingglass") { destination = .search }
-                        discoveryAction("图片反搜", "photo") { destination = .reverseImage }
-                            .accessibilityIdentifier("reverse-image")
-                        discoveryAction("浏览历史", "clock") { presentedHistory = .all }
-                        discoveryAction("排行榜", "chart.bar") { destination = .rankings }
-                        discoveryAction("全部站点", "square.grid.2x2") { destination = .sites }
-                        discoveryAction("订阅", "bell") { destination = .subscriptions }
-                    }.padding(.vertical, 8)
+                    Button(access.tr("浏览历史")) { presentedHistory = .all }
+                    Button(access.tr("搜索")) { destination = .search }
+                    Button(access.tr("图片反搜")) { destination = .reverseImage }
+                        .accessibilityIdentifier("reverse-image")
+                    Button(access.tr("排行榜")) { destination = .rankings }
+                    Button(access.tr("全部站点")) { destination = .sites }
+                    Button(access.tr("订阅")) { destination = .subscriptions }
                 }
                 if index == 1 {
-                    if let session = model.session, let library = InstalledSources.library {
-                        SiteFavoritesEntry(session: session, library: library, locale: access.locale,
-                            incognito: access.privacy?.incognito == true, tr: access.tr)
-                    }
                     Button(access.tr("书库更新")) { destination = .updates(shelf.category) }
                     Button(access.tr("播放列表")) { destination = .authorPlaylists }
                         .accessibilityIdentifier("saved-author-playlists")
@@ -798,7 +767,7 @@ private enum LibraryDestination {
                     let cover = Button {
                         followDownloadAction(coverAction, work: work)
                     } label: {
-                        DownloadArtwork(session: session, work: work, allowRemote: access.privacy?.savingMode.showsHomeFeeds == true)
+                        DownloadArtwork(session: session, work: work, allowRemote: access.privacy.map { ($0.dataSavingMode ?? "off") == "off" } ?? false)
                             .frame(width: grid ? nil : 52, height: grid ? 114 : 62)
                             .frame(maxWidth: grid ? .infinity : nil).contentShape(Rectangle())
                     }.buttonStyle(.borderless).disabled(coverAction == .unavailable)
@@ -1798,8 +1767,7 @@ private struct HomeRefresh: ViewModifier {
     @State private var saving = false
     @State private var expanded = Set<String>()
     @State private var hidden = Set<String>()
-    @Environment(\.dataSavingMode) private var savingMode
-    private var dataSaver: Bool { !savingMode.showsHomeFeeds }
+    @State private var dataSaver = false
     @State private var feedRevision = 0
     @State private var optionsSite: InstalledSite?
     @StateObject private var translation = TranslationPage()
@@ -1826,12 +1794,6 @@ private struct HomeRefresh: ViewModifier {
 
     var body: some View {
         Section(header: Text(tr("首页兴趣"))) {
-            if dataSaver {
-                Text(tr(savingMode.searchOnlySources
-                    ? "主页和域页仅显示站点入口；站点页不自动加载作品，只响应搜索"
-                    : "主页和域页仅显示站点入口，进入站点后再加载作品"))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             HStack {
                 TranslationControls(page: translation, tr: tr)
                 Spacer()
@@ -1883,26 +1845,22 @@ private struct HomeRefresh: ViewModifier {
                             }
                             .accessibilityIdentifier("choose-featured-site:" + option.id)
                         }
-                    } label: { Text(tr(option.label)).font(.headline) }
-                    ForEach(rows.prefix(expanded.contains(option.id) ? rows.count : 1)) { site in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Button { open(site) } label: {
-                                HStack {
-                                    Text(site.name ?? site.key).font(.headline)
-                                    Spacer()
-                                    Image(systemName: "chevron.forward").font(.caption)
-                                }.contentShape(Rectangle())
-                            }.contextMenu {
-                                Button(tr("站点设置")) { optionsSite = site }
-                                visibilityButton(site)
+                        ForEach(rows) { site in
+                            VStack(alignment: .leading) {
+                                Button(site.name ?? site.key) { open(site) }.contextMenu {
+                                    Button(tr("站点设置")) { optionsSite = site }
+                                    visibilityButton(site)
+                                }
+                                if !dataSaver && !hidden.contains(site.key) && site.entryFeed != nil {
+                                    HomeFeedPreview(session: session, library: library, site: site, locale: locale,
+                                                    incognito: incognito, tr: tr, translation: translation, revision: feedRevision)
+                                }
                             }
-                            if !dataSaver && !hidden.contains(site.key) && site.entryFeed != nil {
-                                HomeFeedPreview(session: session, library: library, site: site, locale: locale,
-                                                incognito: incognito, tr: tr, translation: translation, revision: feedRevision)
-                            }
+                            #if os(iOS)
+                            .buttonStyle(.borderless)
+                            #endif
                         }
-                        .buttonStyle(.borderless)
-                    }
+                    } label: { Text(tr(option.label)) }
                 }
             }
         }.onChange(of: revision) { _ in
@@ -1922,6 +1880,7 @@ private struct HomeRefresh: ViewModifier {
                 order = settings.domainOrder ?? []
                 expanded = Set(settings.homeExpandedDomains ?? [])
                 hidden = Set(settings.homeHiddenSources ?? [])
+                dataSaver = (settings.dataSavingMode ?? "off") != "off"
                 sites = values
                 capabilities(values)
                 failed = false
@@ -1962,60 +1921,19 @@ private struct HomeRefresh: ViewModifier {
     @State private var selected: SiteWork?
     @State private var failed = false
     @State private var retry = 0
-    @State private var manualRetry = false
-    @State private var loading = true
-    @Environment(\.sizeCategory) private var textSize
-
-    private var placeholder: String {
-        switch site.mediaType {
-        case "voice": return "headphones"
-        case "video": return "film"
-        case "game": return "gamecontroller"
-        case "post", "article": return "doc.text"
-        default: return "book.closed"
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if loading { ProgressView() }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(works) { work in
-                        Button { selected = work } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ShelfCover(session: session, source: site.key, address: work.cover ?? "", placeholder: placeholder)
-                                    .frame(height: 140).background(Color.secondary.opacity(0.08))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                RemoteText(original: work.title, dictionary: nil, session: session, library: library, locale: locale, page: translation)
-                                    .font(.subheadline).lineLimit(3).multilineTextAlignment(.leading)
-                            }.frame(width: textSize.isAccessibilityCategory ? 188 : 108)
-                        }.buttonStyle(.plain).disabled(!site.detail)
-                    }
-                }
+            ForEach(works) { work in
+                Button { selected = work } label: {
+                    RemoteText(original: work.title, dictionary: nil, session: session, library: library, locale: locale, page: translation)
+                }.buttonStyle(.borderless).disabled(!site.detail)
             }
-            if failed {
-                Text(tr("加载失败"))
-                Button(tr("重试")) {
-                    manualRetry = true
-                    retry += 1
-                }
-            }
+            if failed { Text(tr("加载失败")); Button(tr("重试")) { retry += 1 } }
         }.task(id: "\(revision)/\(retry)") {
             failed = false
-            loading = true
-            defer { if !Task.isCancelled { loading = false } }
             do {
-                func fetch(_ ticket: ManualRead?) async throws -> SiteWorkPage {
+                let page = try await prompt.perform { ticket in
                     try await session.sitePage(library, site: site, keyword: "", page: 1, cursor: nil, confirmation: ticket)
-                }
-                // Automatic previews should not open verification sheets while scrolling.
-                let page: SiteWorkPage
-                if manualRetry {
-                    manualRetry = false
-                    page = try await prompt.perform(fetch)
-                } else {
-                    page = try await fetch(nil)
                 }
                 try Task.checkCancellation()
                 works = Array(page.items.prefix(6))
@@ -2147,28 +2065,20 @@ private struct MissingRestoredSite:Identifiable {
     @State private var settings = true
     @State private var sources = true
     @State private var credentials = false
-    @State private var encrypt = true
-    @State private var password = ""
-    @State private var confirmation = ""
-    @State private var message: String?
     @State private var busy = false
     @State private var failed = false
 
-    private func restore(_ url: URL, password: String?) {
+    private func restore(_ url: URL) {
         guard !busy else { return }
-        busy = true; failed = false; message = nil; restored = false; retryBackup = nil; missingSites = []; reviewingSite=nil
+        busy = true; failed = false; restored = false; retryBackup = nil; missingSites = []; reviewingSite=nil
         Task {
             defer { busy = false }
             do {
                 guard let siteLibrary = InstalledSources.library else { throw SiteReadError.malformed }
-                let missing = try await session.restoreBackup(from: url, library: siteLibrary, password: password)
+                let missing = try await session.restoreBackup(from: url, library: siteLibrary)
                 var keys=Set<String>()
                 missingSites=missing.filter{!$0.key.isEmpty && keys.insert($0.key).inserted}
                     .sorted{$0.key<$1.key}.map{MissingRestoredSite(source:$0)}
-            } catch StorageError.InvalidBackup {
-                message = "密码或本机密钥不匹配，或备份文件无效。"
-                retryBackup = url
-                return
             } catch {
                 failed = true; retryBackup = url
                 return
@@ -2191,18 +2101,16 @@ private struct MissingRestoredSite:Identifiable {
         guard !busy else { return }
         busy = true
         failed = false
-        message = nil
         Task {
             defer { busy = false }
             do { try await operation(); try await refresh() }
-            catch StorageError.InvalidBackup { message = "密码或本机密钥不匹配，或备份文件无效。" }
             catch { failed = true }
         }
     }
 
     var body: some View {
         Section { Button(tr("备份与恢复")) {
-            restored = false; failed = false; message = nil; retryBackup = nil; missingSites = []; reviewingSite=nil; open = true
+            restored = false; failed = false; retryBackup = nil; missingSites = []; reviewingSite=nil; open = true
         } }
             .sheet(isPresented: $open) {
                 VStack(alignment: .leading) {
@@ -2214,12 +2122,10 @@ private struct MissingRestoredSite:Identifiable {
                     List {
                         Button(tr("创建备份")) {
                             library = true; settings = true; sources = true; credentials = false
-                            encrypt = true; password = ""; confirmation = ""
                             creating = true
                         }.accessibilityIdentifier("backup-create")
                         Button(tr("从文件恢复")) { picking = true }
                             .accessibilityIdentifier("backup-import")
-                        Text(tr("新自动备份使用本机密钥加密，仅可在本机恢复。")).font(.footnote)
                         if let url = retryBackup {
                             Button(tr("重试")) { selectedBackup = url }
                                 .accessibilityIdentifier("backup-restore-retry")
@@ -2265,7 +2171,6 @@ private struct MissingRestoredSite:Identifiable {
                     }.disabled(busy)
                     if busy { ProgressView().padding(.horizontal) }
                     if failed { Text(tr("操作失败，请重试")).padding(.horizontal) }
-                    if let message { Text(tr(message)).padding(.horizontal) }
                 }
                 #if os(macOS)
                 .frame(minWidth: 420, minHeight: 340)
@@ -2283,32 +2188,18 @@ private struct MissingRestoredSite:Identifiable {
                         if (error as NSError).code != NSUserCancelledError { failed = true }
                     }
                 }
+                .alert(tr("恢复备份？"), isPresented: Binding(get: { selectedBackup != nil },
+                       set: { if !$0 { selectedBackup = nil } }), presenting: selectedBackup) { url in
+                    Button(tr("取消"), role: .cancel) {}
+                    Button(tr("恢复")) { restore(url) }.accessibilityIdentifier("backup-restore-confirm")
+                } message: { url in
+                    Text(verbatim: url.lastPathComponent + "\n" + tr("备份会与当前数据合并：收藏与进度保留合并规则，设置会被覆盖；如果包含登录与确认状态，也会替换对应站点的当前会话。"))
+                }
                 .alert(tr("删除备份？"), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { url in
                     Button(tr("删除"), role: .destructive) { change { try await session.deleteBackup(url) } }
                     Button(tr("取消"), role: .cancel) {}
                 } message: { Text($0.lastPathComponent) }
-                .sheet(isPresented: Binding(get: { selectedBackup != nil }, set: { if !$0 { selectedBackup = nil } }),
-                       onDismiss: { password = "" }) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(tr("恢复备份？")).font(.headline)
-                        Text(verbatim: selectedBackup?.lastPathComponent ?? "")
-                        Text(tr("备份会与当前数据合并：收藏与进度保留合并规则，设置会被覆盖；如果包含登录与确认状态，也会替换对应站点的当前会话。"))
-                        SecureField(tr("备份密码（本机或未加密备份留空）"), text: $password)
-                        HStack {
-                            Button(tr("取消"), role: .cancel) { selectedBackup = nil }
-                            Spacer()
-                            Button(tr("恢复")) {
-                                guard let url = selectedBackup else { return }
-                                selectedBackup = nil
-                                restore(url, password: password.isEmpty ? nil : password)
-                            }.accessibilityIdentifier("backup-restore-confirm")
-                        }
-                    }.padding()
-                    #if os(macOS)
-                    .frame(minWidth: 380, minHeight: 240)
-                    #endif
-                }
-                .sheet(isPresented: $creating, onDismiss: { password = ""; confirmation = "" }) {
+                .sheet(isPresented: $creating) {
                     VStack(alignment: .leading) {
                         Text(tr("备份内容")).font(.headline)
                         ScrollView {
@@ -2317,35 +2208,19 @@ private struct MissingRestoredSite:Identifiable {
                                 Toggle(tr("应用设置"), isOn: $settings)
                                 Toggle(tr("站点列表与站点设置"), isOn: $sources)
                                 Toggle(tr("站点登录与确认状态"), isOn: $credentials).disabled(!sources)
-                                if credentials { Text(tr("包括 Cookie、令牌、私有数据和敏感请求头。部分站点可能需要重新验证。")).font(.footnote) }
-                                Toggle(tr("密码加密"), isOn: $encrypt).disabled(credentials)
-                                if encrypt {
-                                    Text(tr("请妥善保管密码，遗失后无法恢复备份。")).font(.footnote)
-                                    SecureField(tr("备份密码"), text: $password)
-                                    SecureField(tr("确认备份密码"), text: $confirmation)
-                                    if !confirmation.isEmpty && !password.utf8.elementsEqual(confirmation.utf8) {
-                                        Text(tr("两次输入的密码不一致")).foregroundColor(.red)
-                                    }
-                                } else {
-                                    Text(tr("未加密的备份可被他人直接读取。")).foregroundColor(.red)
-                                }
+                                Text(tr("包含 Cookie、Token、插件私有数据和站点验证状态。文件未加密，请妥善保管；过期或绑定设备的会话可能需要重新验证。")).font(.footnote)
                             }
                         }
                         HStack {
                             Button(tr("取消"), role: .cancel) { creating = false }
                             Spacer()
                             Button(tr("创建备份")) {
-                                let secret = encrypt ? password : nil
                                 creating = false
-                                change { try await session.createBackup(library: library, settings: settings, sources: sources,
-                                                                         credentials: credentials, password: secret) }
-                            }.disabled((!library && !settings && !sources) ||
-                                      (encrypt && (password.isEmpty || !password.utf8.elementsEqual(confirmation.utf8))))
-                                .accessibilityIdentifier("backup-create-confirm")
+                                change { try await session.createBackup(library: library, settings: settings, sources: sources, credentials: credentials) }
+                            }.disabled(!library && !settings && !sources).accessibilityIdentifier("backup-create-confirm")
                         }
                     }.padding()
                     .onChange(of: sources) { if !$0 { credentials = false } }
-                    .onChange(of: credentials) { if $0 { encrypt = true } }
                     #if os(macOS)
                     .frame(minWidth: 380, minHeight: 330)
                     #endif
@@ -2612,15 +2487,6 @@ private struct AppleSettingsForm<Content: View>: View {
                 }
             }
             Section(header: Text(access.tr("网络"))) {
-                Picker(access.tr("省流量模式"), selection: Binding(
-                    get: { access.privacy?.savingMode ?? .off },
-                    set: { (mode: DataSavingMode) in
-                        Task { await access.updatePreference("dataSavingMode", json: "\"\(mode.rawValue)\"") }
-                    })) {
-                    Text(access.tr("关闭")).tag(DataSavingMode.off)
-                    Text(access.tr("普通省流")).tag(DataSavingMode.standard)
-                    Text(access.tr("超级省流")).tag(DataSavingMode.searchOnly)
-                }.pickerStyle(.menu).disabled(access.busy)
                 Button(access.tr("HTTP 代理")) {
                     proxy = access.privacy?.proxy ?? ""
                     invalidProxy = false

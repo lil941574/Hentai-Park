@@ -25,6 +25,8 @@ import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.FocusRequester
@@ -237,8 +239,14 @@ internal fun CategoryManager(store: ProgressStore, prefs: ReaderPreferences, lea
         }) { insets ->
       Column(Modifier.fillMaxSize().padding(insets)) {
         Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically) {
-            ParkBackButton(prefs, enabled = !busy, onClick = leave)
-            ParkBarTitle(prefs.tr("分类"))
+            Box(Modifier.width(56.dp),contentAlignment=Alignment.Center) {
+                IconButton(enabled=!busy,onClick=leave) { Icon(painterResource(R.drawable.back_action),prefs.tr("返回")) }
+            }
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density,density.fontScale.coerceAtMost(1.34f))) {
+                Text(prefs.tr("分类"),modifier=Modifier.padding(start=16.dp),style=MaterialTheme.typography.titleSmall,
+                    fontWeight=FontWeight.SemiBold)
+            }
         }
         error?.takeUnless { edit || delete!=null }?.let { Failure(it,prefs::tr) { attempt++ } }
         if (rows?.isEmpty()==true) Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())

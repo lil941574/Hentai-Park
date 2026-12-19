@@ -59,7 +59,7 @@ private val sectionNames = mapOf("market" to "市场排行榜","site" to "站点
 private fun RankingChoice(value: String, choices: Map<String,String>, choose: (String)->Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        ParkMenuChip(choices[value].orEmpty(), false, { expanded = true })
+        OutlinedButton(onClick={expanded=true}) { Text(choices[value].orEmpty()) }
         DropdownMenu(expanded, { expanded=false }) {
             choices.forEach { (id,label) ->
                 DropdownMenuItem(text={Text(label)},onClick={expanded=false;choose(id)})
@@ -176,7 +176,7 @@ internal fun Rankings(store: ProgressStore, prefs: ReaderPreferences, sites: Lis
     }
     key(active.id) {
         if(work==null) {
-            Row(Modifier.padding(horizontal = ParkGap.page).horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 RankingChoice(active.category,categories.associateWith { prefs.tr(domainNames[it] ?: it) }) {
                     select(chooseBoard(all,saved,it))
                 }
@@ -193,10 +193,9 @@ internal fun Rankings(store: ProgressStore, prefs: ReaderPreferences, sites: Lis
                     select(available.first{it.id==id})
                 }
                 SearchVisibilityOptions(prefs,showBlocked,false,{ showBlocked=it })
-                ParkTool(prefs.tr("排行榜配置"), R.drawable.tune) { settings = true }
+                TextButton(onClick={settings=true}){Text(prefs.tr("排行榜配置"))}
             }
-            if(active.metric.isNotBlank())Text(active.metric, Modifier.padding(horizontal = ParkGap.page, vertical = 4.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if(active.metric.isNotBlank())Text(active.metric,Modifier.padding(horizontal=16.dp))
         }
         RankingResults(store,prefs,active,work,preview,displaySites,showBlocked,onOptions={ values ->
             edit({ state -> rememberBoard(state,active);state.group("options").put(active.id,values) })

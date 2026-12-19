@@ -1,11 +1,8 @@
-import { uuid } from './uuid.js';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { api, request } from './api.js';
 import { t, useLanguage } from './i18n.js';
 import { useConversationInput } from './conversation-input.js';
-// 读取实例的无痕状态，切换模式时销毁临时会话。
-import { useSharedState } from './native.js';
 import { TavernConnectionEditor, type TavernConnection } from './tavern-connections.js';
 import { TavernLoreTranslations } from './worldbook-controls.js';
 
@@ -111,7 +108,7 @@ async function generate(path: string, body: unknown, signal: AbortSignal, onDelt
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: 'text/event-stream',
-    'x-request-id': uuid(),
+    'x-request-id': crypto.randomUUID(),
   };
   if (csrf) headers['x-csrf-token'] = csrf;
   const response = await fetch(API_BASE + path, {
@@ -170,40 +167,28 @@ async function generate(path: string, body: unknown, signal: AbortSignal, onDelt
   }
 }
 
-type ChatProps = {
+export function TavernChat({
+  assetId,
+  initialGreeting,
+  name = '',
+  greetings = [],
+  avatar,
+}: {
   assetId: string;
   initialGreeting: string;
   name?: string;
   greetings?: string[];
   avatar?: string;
-};
-
-export function TavernChat(props: ChatProps) {
-  const { incognito } = useSharedState();
-  const [saved, setSaved] = useState<{assetId:string; value:Conversation}>();
-  if (incognito === undefined) return null;
-  // 只保留普通模式已选中的会话。切换时让 React 卸载输入框、流式请求及所有内存草稿。
-  const conversation = !incognito && saved?.assetId === props.assetId ? saved.value : {};
-  return <ChatSession key={JSON.stringify([props.assetId, incognito])} {...props}
-    privateSession={incognito} conversation={conversation}
-    setConversation={(value) => { if (!incognito) setSaved({assetId:props.assetId, value}); }} />;
-}
-
-function ChatSession({
-  assetId, initialGreeting, name = '', greetings = [], avatar, privateSession, conversation, setConversation,
-}: ChatProps & {
-  privateSession: boolean;
-  conversation: Conversation;
-  setConversation: (value:Conversation) => void;
 }) {
-  const [rows, setRows] = useState<Message[]>(conversation.messages ?? (initialGreeting ? [{ role: 'assistant', content: initialGreeting }] : []));
+  const [rows, setRows] = useState<Message[]>(initialGreeting ? [{ role: 'assistant', content: initialGreeting }] : []);
   const [suggestedMemory,setSuggestedMemory]=useState('');
   const [inspection,setInspection]=useState<Result['inspection']>();
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [connection, setConnection] = useState<TavernConnection>();
   const [useTranslated, setUseTranslated] = useState(false);
-  const [settings, setSettings] = useState<Settings>({...defaults, ...conversation.settings});
+  const [settings, setSettings] = useState<Settings>(defaults);
+  const [conversation, setConversation] = useState<Conversation>({});
   const input = useConversationInput(assetId, conversation.conversationId);
   const draft = input.value;
   const [history, setHistory] = useState<Conversation[]>([]);
@@ -235,7 +220,6 @@ function ChatSession({
   const path = '/api/v1/tavern/assets/' + encodeURIComponent(assetId);
 
   const refresh = async () => {
-    if (privateSession) return;
     const value = await request<{ items: Conversation[] }>(path + '/conversations');
     if (active.current) setHistory(value.items);
   };
@@ -261,12 +245,6 @@ function ChatSession({
   }, [path]);
 
   const save = async (messages = rows, submitted?: string) => {
-    if (!active.current) return;
-    if (privateSession) {
-      // 临时会话只清空已发送的输入，沿用输入框本身的无痕隔离。
-      input.afterSave(undefined, submitted);
-      return;
-    }
     const value = await request<Conversation>(path + '/conversations', {
       method: 'POST',
       body: JSON.stringify({ ...conversation, messages, settings }),
@@ -377,7 +355,6 @@ function ChatSession({
 
   const updateMessages = async (next: Message[]) => {
     setRows(next);
-    if (privateSession) return;
     setBusy(true);
     try {
       await save(next);
@@ -400,7 +377,7 @@ function ChatSession({
   };
 
   const branch = async (index: number) => {
-    if (privateSession || !(await confirmSwitch()) || !active.current) return;
+    if (!(await confirmSwitch())) return;
     setBusy(true);
     try {
       const next = rows.slice(0, index + 1);
@@ -481,10 +458,6 @@ function ChatSession({
         <div>
           <h3>{name || t('会话')}</h3>
           <span role="status">{busy ? t('正在生成') : connection?.usable ? t('可以开始对话') : t('尚未配置服务')}</span>
-          <p>{t('生成时，消息、对话历史、角色、人设、记忆和匹配的世界书内容可能发送给 {host}。', {
-            host: connection ? new URL(connection.endpoint).host : t('你配置的 AI 服务'),
-          })}</p>
-          {privateSession && <p>{t('无痕模式下此会话不会保存。')}</p>}
         </div>
         <button className="chip" aria-expanded={toolsOpen} onClick={() => setToolsOpen((value) => !value)}>
           {t(toolsOpen ? '关闭会话设置' : '会话设置')}
@@ -560,9 +533,9 @@ function ChatSession({
                 >
                   {t('编辑消息')}
                 </button>
-                {!privateSession && <button type="button" disabled={busy} onClick={() => void branch(index)}>
+                <button type="button" disabled={busy} onClick={() => void branch(index)}>
                   {t('从此处分支')}
-                </button>}
+                </button>
                 <button type="button" disabled={busy || !message.alternatives?.length} onClick={() => void switchAlternative(index)}>
                   {t('切换候选回复')}
                 </button>
@@ -666,7 +639,7 @@ function ChatSession({
       ) : null}
 
       <div className="tavern-tools" hidden={!toolsOpen}>
-        {!privateSession && <div className="action-row">
+        <div className="action-row">
           <button
             className="chip"
             disabled={busy}
@@ -683,7 +656,7 @@ function ChatSession({
               {t('删除会话')}
             </button>
           ) : null}
-        </div>}
+        </div>
 
         <details ref={connectionPanel} className="detail-secondary">
           <summary>{t('AI连接设置')}</summary>

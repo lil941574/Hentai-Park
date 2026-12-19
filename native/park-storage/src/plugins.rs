@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
-        Ok(info) if info.is_file() => crate::privacy::read(path).map(Some).map_err(|_| Error::IoFailure),
+        Ok(info) if info.is_file() => fs::read(path).map(Some).map_err(|_| Error::IoFailure),
         Ok(_) => Err(Error::InvalidJournal),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Error::IoFailure),
@@ -130,8 +130,7 @@ pub fn seed(
             return Err(Error::InvalidJournal);
         }
         match read(&dir.join(&name))? {
-            // 首次写入中断后可能跨版本重试。保留未登记的异版脚本，继续安装其它站点。
-            Some(old) if old != bytes => continue,
+            Some(old) if old != bytes => return Err(Error::InvalidJournal),
             None => put(&dir, &name, Some(&bytes))?,
             _ => (),
         }

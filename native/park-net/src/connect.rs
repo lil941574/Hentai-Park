@@ -1,6 +1,4 @@
 use crate::{policy::public_address, Error};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use percent_encoding::percent_decode_str;
 use rustls::{pki_types::ServerName, ClientConfig};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -35,19 +33,6 @@ pub(crate) fn http1_tls_config(config: &ClientConfig) -> Arc<ClientConfig> {
     Arc::new(proxy_cfg)
 }
 
-pub(crate) fn proxy_authorization(proxy: &Url) -> Result<Option<String>, Error> {
-    if proxy.username().is_empty() && proxy.password().is_none() {
-        return Ok(None);
-    }
-    let user = percent_decode_str(proxy.username()).decode_utf8().map_err(|_| Error::Blocked)?;
-    let password = percent_decode_str(proxy.password().unwrap_or_default())
-        .decode_utf8().map_err(|_| Error::Blocked)?;
-    if user.is_empty() || user.contains(':') || user.chars().chain(password.chars()).any(char::is_control) {
-        return Err(Error::Blocked);
-    }
-    Ok(Some(STANDARD.encode(format!("{user}:{password}"))))
-}
-
 async fn tunnel(proxy: &Url, target: &str, config: Arc<ClientConfig>) -> Result<Socket, Error> {
     let host = proxy
         .host_str()
@@ -62,13 +47,7 @@ async fn tunnel(proxy: &Url, target: &str, config: Arc<ClientConfig>) -> Result<
     if proxy.scheme() == "https" {
         (io, _) = tls(io, host, http1_tls_config(&config)).await?;
     }
-    // Keep proxy credentials outside the origin request and its redirect chain.
-    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
-    if let Some(auth) = proxy_authorization(proxy)? {
-        request.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
-    }
-    request.push_str("\r\n");
-    io.write_all(request.as_bytes())
+    io.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await
         .map_err(|_| Error::Network)?;
     let mut reply = Vec::new();
@@ -90,6 +69,7 @@ async fn tunnel(proxy: &Url, target: &str, config: Arc<ClientConfig>) -> Result<
 #[derive(Clone, Copy)]
 pub(crate) enum AddressPolicy {
     AllPublic,
+    PublicMedia,
     Model,
 }
 
@@ -108,14 +88,6 @@ fn proxy_host_allowed(host: &str, policy: &AddressPolicy) -> bool {
         && !matches!(lower.as_str(), "localhost" | "ip6-localhost")
         && !lower.ends_with(".localhost")
         && !lower.ends_with(".local")
-}
-
-fn filter_public_addresses(addresses: &mut Vec<SocketAddr>, allow_mihomo: bool) {
-    addresses.retain(|address| {
-        public_address(address.ip())
-            || (allow_mihomo && matches!(address.ip(), IpAddr::V6(ip)
-                if ip.segments()[..3] == [0xfdfe, 0xdcba, 0x9876]))
-    });
 }
 
 fn interleave_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -252,10 +224,12 @@ pub(crate) async fn connect(
             .map_err(|_| Error::Dns)?
             .collect()
     };
-    if matches!(policy, AddressPolicy::AllPublic) {
-        // Only HTTPS DNS answers can use the proxy pool. Connect to the filtered IPs directly.
-        let allow_mihomo = https && pinned.is_none() && matches!(url.host(), Some(url::Host::Domain(_)));
-        filter_public_addresses(&mut addresses, allow_mihomo);
+    match policy {
+        AddressPolicy::PublicMedia => addresses.retain(|address| public_address(address.ip())),
+        AddressPolicy::AllPublic if addresses.iter().any(|address| !public_address(address.ip())) => {
+            return Err(Error::Blocked);
+        }
+        _ => {}
     }
     if addresses.is_empty() {
         return Err(Error::Blocked);

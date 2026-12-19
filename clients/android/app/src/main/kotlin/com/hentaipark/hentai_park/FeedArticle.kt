@@ -74,8 +74,11 @@ internal fun FeedArticle(
         summary?.optString("cover")?.takeIf(String::isNotBlank), null)
     val address = webAddress(detail?.optString("url").orEmpty())?.takeIf { it.scheme == "https" }
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        ParkBackButton(prefs) { dispatcher?.onBackPressed() }
-        ParkBarTitle(site.optString("name", source))
+        IconButton(onClick = { dispatcher?.onBackPressed() }) {
+            Icon(painterResource(R.drawable.back_action), prefs.tr("返回"))
+        }
+        Text(site.optString("name", source), Modifier.weight(1f).padding(start = 20.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
         visibilityAction?.invoke()
         if (address != null) IconButton(onClick = {
             try {

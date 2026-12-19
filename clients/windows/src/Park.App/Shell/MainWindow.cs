@@ -54,11 +54,6 @@ public sealed class MainWindow : Window
     private static bool _unlockPromptOpen;
     private bool _active;
     internal bool IsActiveWindow => _active;
-    // 原生 WebView2 是独立 HWND，应用锁和窗口关闭必须同步隐藏它。
-    internal event Action? StopVerification;
-    internal bool HasVerification => StopVerification != null;
-    internal static MainWindow? OwnerOf(FrameworkElement element) =>
-        OpenWindows.FirstOrDefault(window => window.Content.XamlRoot == element.XamlRoot);
     private bool _closing;
     private bool _allowClose;
     private DataTransferManager? _shareManager;
@@ -318,7 +313,9 @@ public sealed class MainWindow : Window
         Grid.SetColumn(brandRow, 1);
         bar.Children.Add(brandRow);
 
-        _titleBarDragRegion = bar;
+        _titleBarDragRegion = new Grid { Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)) };
+        Grid.SetColumn(_titleBarDragRegion, 2);
+        bar.Children.Add(_titleBarDragRegion);
 
         var centerTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
 
@@ -376,41 +373,6 @@ public sealed class MainWindow : Window
         Grid.SetColumn(centerTools, 3);
         bar.Children.Add(centerTools);
 
-        // The whole row is caption space except for the interactive controls.
-        // WinUI reports DIPs while the non-client API takes physical pixels.
-        void UpdateHitRegions()
-        {
-            if (bar.XamlRoot is null || !bar.IsLoaded || _titleBarDragRegion != bar) return;
-            var scale = bar.XamlRoot.RasterizationScale;
-            var regions = new List<Windows.Graphics.RectInt32>();
-            foreach (FrameworkElement control in new FrameworkElement[] { _backButton, _globalSearchBox, _incognitoPill })
-            {
-                if (control.Visibility != Visibility.Visible || control.ActualWidth <= 0) continue;
-                var origin = control.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point());
-                var left = (int)Math.Floor(origin.X * scale);
-                var top = (int)Math.Floor(origin.Y * scale);
-                regions.Add(new Windows.Graphics.RectInt32(left, top,
-                    (int)Math.Ceiling((origin.X + control.ActualWidth) * scale) - left,
-                    (int)Math.Ceiling((origin.Y + control.ActualHeight) * scale) - top));
-            }
-            Microsoft.UI.Input.InputNonClientPointerSource.GetForWindowId(AppWindow.Id)
-                .SetRegionRects(Microsoft.UI.Input.NonClientRegionKind.Passthrough, regions.ToArray());
-        }
-        void RootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdateHitRegions();
-        XamlRoot? attachedRoot = null;
-        bar.Loaded += (_, _) =>
-        {
-            attachedRoot = bar.XamlRoot;
-            attachedRoot.Changed += RootChanged;
-            UpdateHitRegions();
-        };
-        bar.Unloaded += (_, _) =>
-        {
-            if (attachedRoot != null) attachedRoot.Changed -= RootChanged;
-        };
-        bar.SizeChanged += (_, _) => UpdateHitRegions();
-        centerTools.SizeChanged += (_, _) => UpdateHitRegions();
-
         return bar;
     }
 
@@ -454,7 +416,6 @@ public sealed class MainWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Background = c.Workspace,
         };
-        _workspaceTabs.SelectionChanged += (_, _) => StopVerification?.Invoke();
         _workspaceTabs.TabCloseRequested += (_, e) =>
         {
             if (_workspaceTabs.TabItems.IndexOf(e.Tab) > 0)
@@ -842,7 +803,6 @@ public sealed class MainWindow : Window
     private void RefreshOverlaysVisibility()
     {
         if (_onboardingOverlay is null) return;
-        if (IsGated) StopVerification?.Invoke();
         var needsOnboarding = !AppSettings.Instance.AdultConfirmed || !AppSettings.Instance.Onboarded;
         _onboardingOverlay.Visibility = needsOnboarding ? Visibility.Visible : Visibility.Collapsed;
         _lockOverlay.Visibility = (!needsOnboarding && _locked) ? Visibility.Visible : Visibility.Collapsed;
@@ -1071,7 +1031,6 @@ public sealed class MainWindow : Window
 
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        StopVerification?.Invoke();
         if (_allowClose) return;
         if (OpenWindows.Count > 1)
         {

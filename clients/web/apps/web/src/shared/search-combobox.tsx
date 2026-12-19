@@ -4,13 +4,9 @@ import { api, request } from '../api.js';
 import { navigateClick, searchSelectionQuery } from '../app/app-context.js';
 import { NavigationIcon } from '../browse-ui.js';
 import { t } from '../i18n.js';
+import { useSharedState } from '../native.js';
 import { usePreferences } from '../preferences.js';
-import {
-  // 提供手动识别和翻译，联想由本组合框处理。
-  SearchTools,
-  // 仅在当前输入允许联网时请求联想。
-  useSearchInputPrivacy,
-} from '../search-tools.js';
+import { SearchTools } from '../search-tools.js';
 
 function looksResolvable(input: string): boolean {
   const trimmed = input.trim();
@@ -43,7 +39,7 @@ export function SearchBox({
   historyCategory?: string;
   onSearch?: (query: string) => void;
 }) {
-  const { incognito, allowSuggestions, recordInput } = useSearchInputPrivacy();
+  const shared = useSharedState();
   const prefs = usePreferences();
   const [value, setValue] = useState(initial);
   const [composing, setComposing] = useState(false);
@@ -64,12 +60,12 @@ export function SearchBox({
     try { return keywordHistoryBuckets(prefs.settings.searchHistories, prefs.settings.searchHistory); }
     catch { return undefined; } // Leave malformed legacy data alone; searching itself still works.
   }, [prefs.settings.searchHistories,prefs.settings.searchHistory]);
-  const canRemember = incognito === false && prefs.ready && Boolean(buckets);
+  const canRemember = shared.incognito === false && prefs.ready && Boolean(buckets);
   const historyItems = canRemember ? buckets?.[JSON.stringify(bucket)] ?? [] : [];
-  const privateMode = useRef(incognito);
-  privateMode.current = incognito;
+  const privateMode = useRef(shared.incognito);
+  privateMode.current = shared.incognito;
   const editHistory = async (operation: 'remember'|'remove'|'clear', word?: string) => {
-    if (incognito === true || (operation !== 'remember' && !canRemember)) return false;
+    if (shared.incognito === true || (operation !== 'remember' && !canRemember)) return false;
     setHistoryError(false);
     try {
       const {saved} = await request<{saved:boolean}>('/api/v1/search/history/edit', {method:'POST',body:JSON.stringify({operation,word,bucket})});
@@ -116,9 +112,9 @@ export function SearchBox({
       : '');
 
   useEffect(() => {
+    if (composing || !focused) return;
     const trimmed = value.trim();
-    // 自动识别可能调用站点插件，和联想共用授权与取消逻辑。
-    if (!allowSuggestions || !trimmed || composing || !focused) {
+    if (!trimmed) {
       setSuggestions([]);
       setResolved([]);
       return;
@@ -146,7 +142,7 @@ export function SearchBox({
       clearTimeout(timer);
       abort.abort();
     };
-  }, [value, composing, focused, effectiveSource, allowSuggestions]);
+  }, [value, composing, focused, effectiveSource]);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -178,7 +174,7 @@ export function SearchBox({
           onFocus={() => setFocused(true)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => { recordInput(); setValue(event.target.value); }}
+          onChange={(event) => setValue(event.target.value)}
           placeholder={t('搜索作品、标签或番号')}
           aria-label={t('搜索关键词')}
           autoComplete="off"
@@ -201,7 +197,6 @@ export function SearchBox({
           {t('搜索')}
         </button>
         <SearchTools
-          requestSuggestions={false}
           keyword={composing ? '' : value}
           source={effectiveSource}
           navigate={navigate}

@@ -78,7 +78,7 @@ fn group(
 pub fn write(
     db: &Connection,
     root: &Path,
-    mut dest: impl Write,
+    dest: impl Write,
     scope: Scope,
     library: bool,
     settings: bool,
@@ -92,10 +92,9 @@ pub fn write(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid)?
         .as_millis();
-    // 旧入口没有口令参数，不能绕过凭据强制加密或自动备份的本机保护。
-    super::envelope::write(&mut dest, scope, None, |writer| {
-        write_at(db, root, writer, scope, library, settings, plugins, stamp, cancelled)
-    })
+    write_at(
+        db, root, dest, scope, library, settings, plugins, stamp, cancelled,
+    )
 }
 
 pub(super) fn write_at(

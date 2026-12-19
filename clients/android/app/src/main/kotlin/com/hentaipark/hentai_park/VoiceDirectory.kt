@@ -131,9 +131,8 @@ internal fun VoiceDirectory(store:ProgressStore,prefs:ReaderPreferences,source:S
         return
     }
     Column(Modifier.fillMaxSize().systemBarsPadding()){
-        Row(Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
-            verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-            ParkBarTitle(folder?.optString("name") ?: title)
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+            Text(folder?.optString("name") ?: title,Modifier.weight(1f).padding(16.dp),style=MaterialTheme.typography.titleLarge)
             BundleDownload(store,prefs,downloadBook)
         }
         if(rows==null && loading)CircularProgressIndicator()
@@ -146,7 +145,7 @@ internal fun VoiceDirectory(store:ProgressStore,prefs:ReaderPreferences,source:S
                 val id=row.getString("id")
                 Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { when(row.getString("type")){
-                            "directory"->ParkTool(row.getString("name"), R.drawable.folder_action) { nodes[id]=row;stack=stack+id }
+                            "directory"->TextButton(onClick={nodes[id]=row;stack=stack+id}){Text(row.getString("name"))}
                             "audio","video"->TextButton(onClick={
                                 val visibleIds = visibleRows.mapTo(mutableSetOf()) { it.getString("id") }
                                 val snapshot=tracks.filter { it.id in visibleIds }
@@ -210,10 +209,8 @@ private fun VoiceAttachment(prefs: ReaderPreferences, source: String, work: Stri
         catch (_: Exception) { failed = true }
     }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            ParkBackButton(prefs, onClick = leave)
-            ParkBarTitle(name)
-        }
+        TextButton(onClick = leave) { Text(prefs.tr("返回")) }
+        Text(name, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
         val image = bitmap
         when {
             failed -> Failure("加载失败", prefs::tr) { attempt++ }

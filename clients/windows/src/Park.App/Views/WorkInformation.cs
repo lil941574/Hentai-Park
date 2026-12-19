@@ -19,7 +19,7 @@ internal static class WorkInformation
         CancellationTokenSource? loading = null;
         var loaded = false;
 
-        async Task ReadAsync(SiteVerification? resume = null)
+        async Task ReadAsync()
         {
             if (loading != null || loaded || !host.IsLoaded) return;
             using var request = new CancellationTokenSource();
@@ -29,7 +29,7 @@ internal static class WorkInformation
             try
             {
                 var data = await AppHost.Instance.Sources.FetchMetadataAsync(work.Source, work.Id,
-                    request.Token, (page, replay, token) => SiteReview.ShowAsync(host, window, page, replay, token), resume);
+                    request.Token, (page, replay, token) => SiteReview.ShowAsync(host, window, page, replay, token));
                 request.Token.ThrowIfCancellationRequested();
                 var content = new StackPanel { Spacing = 12, MaxWidth = 900, HorizontalAlignment = HorizontalAlignment.Left };
                 content.Children.Add(ParkKit.SerifHeader(data["title"]!.ToString(), 26));
@@ -83,13 +83,11 @@ internal static class WorkInformation
             }
             catch (OperationCanceledException) when (request.IsCancellationRequested) { }
             catch (Exception) when (request.IsCancellationRequested) { }
-            catch (Exception error)
+            catch (Exception)
             {
                 host.Children.Clear();
-                var verify = VerificationView.Action(error, ReadAsync);
-                var retry = verify ?? ParkKit.PrimaryButton(L.Tr("重试"), "\uE72C", () => _ = ReadAsync());
-                var message = verify == null ? L.Tr("站点加载失败，请重试") : L.Tr("站点验证暂未完成");
-                host.Children.Add(ParkKit.EmptyState("\uE783", message, source.Name, retry));
+                var retry = ParkKit.PrimaryButton(L.Tr("重试"), "\uE72C", () => _ = ReadAsync());
+                host.Children.Add(ParkKit.EmptyState("\uE783", L.Tr("站点加载失败，请重试"), source.Name, retry));
             }
             finally
             {

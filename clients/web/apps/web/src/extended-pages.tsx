@@ -1,4 +1,3 @@
-import { uuid } from './uuid.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { api, ApiError, request, type MediaTokenRequest } from './api.js';
@@ -961,7 +960,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
   }, [game]);
 
   const input = (body: Row) =>
-    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: uuid() }) }).catch((err) =>
+    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: crypto.randomUUID() }) }).catch((err) =>
       setError(errorText(err)),
     );
 

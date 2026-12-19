@@ -70,9 +70,6 @@ pub struct Response {
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct PoolKey {
-    // Hyper drives each connection on the runtime that spawned it. A plugin's
-    // current-thread runtime stops polling when its invocation returns.
-    runtime: tokio::runtime::Id,
     partition: u64,
     scheme: String,
     host: String,
@@ -247,9 +244,7 @@ pub struct WireResponse {
     deadline: tokio::time::Instant,
 }
 impl WireResponse {
-    pub fn idle_timeout(&mut self, timeout: Duration) {
-        self.deadline = tokio::time::Instant::now() + timeout;
-    }
+    pub(crate) fn idle_timeout(&mut self,timeout:Duration){self.deadline=tokio::time::Instant::now()+timeout}
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, Error> {
         loop {
             let frame = tokio::select! {biased;_=self.cancel.cancelled()=>return Err(Error::Cancelled),_=self.epoch.cancelled()=>return Err(Error::Cancelled),
@@ -306,8 +301,8 @@ impl Transport {
             !matches!(p.scheme(), "http" | "https")
                 || p.host().is_none()
                 || p.path() != "/"
-                || p.port() == Some(0)
-                || crate::connect::proxy_authorization(p).is_err()
+                || p.username() != ""
+                || p.password().is_some()
                 || p.query().is_some()
                 || p.fragment().is_some()
         }) {
@@ -349,32 +344,22 @@ impl Transport {
         } else {
             HostScope::Declared
         };
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, None, scope, false).await
+        self.buffered(session, domains, request, max_bytes, timeout, cancel, None, scope).await
     }
     pub async fn execute_plugin(
         &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
         timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>,
     ) -> Result<Response, Error> {
-        self.execute_plugin_query(session, domains, request, max_bytes, timeout, cancel, read, false).await
-    }
-    pub async fn execute_plugin_query(
-        &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
-        timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>,
-        read_only_text: bool,
-    ) -> Result<Response, Error> {
         if session.purpose() != crate::Purpose::Source { return Err(Error::Blocked); }
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, read, HostScope::PluginHttp, read_only_text).await
+        self.buffered(session, domains, request, max_bytes, timeout, cancel, read, HostScope::PluginHttp).await
     }
     async fn buffered(
         &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
         timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>, scope: HostScope,
-        read_only_text: bool,
     ) -> Result<Response, Error> {
         let head = request.method == Method::HEAD;
-        let idempotent = (matches!(request.method, Method::GET | Method::HEAD) && request.body.is_none())
-            || (read_only_text && request.method == Method::POST && request.body.is_some());
-        let resume_query = request.method == Method::POST && read.is_some_and(|scope| scope.is_replay());
-        let max_attempts = if idempotent && !resume_query { 3 } else { 1 };
+        let idempotent = matches!(request.method, Method::GET | Method::HEAD);
+        let max_attempts = if idempotent { 3 } else { 1 };
         let overall_deadline = tokio::time::Instant::now() + timeout;
         let mut last_err = Error::Network;
 
@@ -400,7 +385,7 @@ impl Transport {
             }
             let step = async {
                 let mut response = self
-                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read.map(|s| (s, read_only_text)))
+                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read)
                     .await?;
                 let mut data = Vec::new();
                 while let Some(chunk) = response.next_chunk().await? {
@@ -430,8 +415,7 @@ impl Transport {
                     if idempotent
                         && attempt + 1 < max_attempts
                         && matches!(resp.status.as_u16(), 408 | 500 | 502 | 503 | 504)
-                        && !resp.headers.get("cf-mitigated").is_some_and(|v| v == "challenge")
-                        && tokio::time::Instant::now() + Duration::from_millis(800 + 150 * (attempt + 1) as u64) < overall_deadline
+                        && tokio::time::Instant::now() + Duration::from_millis(950) < overall_deadline
                     {
                         last_err = Error::Network;
                         continue;
@@ -464,7 +448,7 @@ impl Transport {
         &self,
         session: &Session,
         domains: &[String],
-        request: Request,
+        mut request: Request,
         timeout: Duration,
         cancel: &CancellationToken,
         session_scope: bool,
@@ -472,6 +456,11 @@ impl Transport {
         if session.purpose() != crate::Purpose::Media {
             return Err(Error::Blocked);
         }
+        // Some media CDNs require a client identifier even for anonymous reads.
+        request
+            .headers
+            .entry(header::USER_AGENT)
+            .or_insert(header::HeaderValue::from_static("HentaiPark"));
         let scope = if session_scope { HostScope::PublicResource } else { HostScope::Declared };
         self.open_scoped(session, domains, request, timeout, cancel, scope, None)
             .await
@@ -484,7 +473,7 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
         scope: HostScope,
-        read: Option<(&crate::ReadScope, bool)>,
+        read: Option<&crate::ReadScope>,
     ) -> Result<WireResponse, Error> {
         let epoch = session.token()?;
         let deadline = tokio::time::Instant::now() + timeout;
@@ -502,7 +491,7 @@ impl Transport {
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
         scope: HostScope,
-        read: Option<(&crate::ReadScope, bool)>,
+        read: Option<&crate::ReadScope>,
     ) -> Result<WireResponse, Error> {
         let original = request.url.origin();
         let mut original_chain = true;
@@ -552,13 +541,7 @@ impl Transport {
             request.headers.remove(header::AUTHORIZATION);
         }
         for _ in 0..8 {
-            if let Some((scope, read_only)) = read {
-                if read_only && request.method == Method::POST && request.body.is_some() {
-                    scope.record_query(&request.url, request.body.as_deref().unwrap_or_default(), epoch)?;
-                } else {
-                    scope.hop(&request, epoch)?;
-                }
-            }
+            if let Some(scope) = read { scope.hop(&request, epoch)?; }
             let url = &request.url;
             let target_allowed = match session.purpose() {
                 crate::Purpose::ExternalImage => public_image_https(url),
@@ -585,7 +568,11 @@ impl Transport {
             } else {
                 None
             };
-            let addresses = AddressPolicy::AllPublic;
+            let addresses = if session.purpose() == crate::Purpose::Media {
+                AddressPolicy::PublicMedia
+            } else {
+                AddressPolicy::AllPublic
+            };
             let mut outbound_headers = request.headers.clone();
             if original_chain && declared && public_https(url) {
                 if scope == HostScope::PluginHttp {
@@ -596,7 +583,7 @@ impl Transport {
                         }
                     }
                 } else if scope == HostScope::PublicResource
-                    && matches!(session.purpose(), crate::Purpose::ExternalImage | crate::Purpose::Media)
+                    && session.purpose() == crate::Purpose::ExternalImage
                     && !outbound_headers.contains_key(header::USER_AGENT)
                 {
                     if let Some(agent) = session
@@ -632,7 +619,6 @@ impl Transport {
             let host_str = url.host_str().ok_or(Error::Blocked)?.to_owned();
             let port = url.port_or_known_default().ok_or(Error::Blocked)?;
             let pool_key = PoolKey {
-                runtime: tokio::runtime::Handle::current().id(),
                 partition: session.id,
                 scheme: url.scheme().to_owned(),
                 host: host_str,
@@ -892,7 +878,6 @@ mod tests {
         })));
         let epoch1 = CancellationToken::new();
         let key1 = PoolKey {
-            runtime: tokio::runtime::Handle::current().id(),
             partition: 1,
             scheme: "https".to_owned(),
             host: "example.com".to_owned(),
@@ -914,10 +899,6 @@ mod tests {
             },
         );
         assert!(pool.checkout(&key2, &epoch1).is_none());
-        let other_runtime = std::thread::spawn(|| {
-            tokio::runtime::Builder::new_current_thread().build().unwrap().handle().id()
-        }).join().unwrap();
-        assert!(pool.checkout(&PoolKey { runtime: other_runtime, ..key1.clone() }, &epoch1).is_none());
         let checked = pool.checkout(&key1, &epoch1);
         assert!(matches!(checked, Some(PooledSender::H1 { reused: true, .. })));
 

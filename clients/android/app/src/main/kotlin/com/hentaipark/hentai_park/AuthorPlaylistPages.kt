@@ -16,8 +16,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogWindowProvider
@@ -130,17 +128,16 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                 linkHeader = {
                     val saved = playlists.lists[source to url]?.visible(prefs)
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        Text(author, style = MaterialTheme.typography.titleLarge,
-                            fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
+                        Text(author, style = MaterialTheme.typography.headlineSmall)
                         if (saved != null) PlaylistPosition(store, prefs, saved)
                         if (collection != null || failure != null)
                             Text(prefs.tr("已找到 {count} 条视频", mapOf("count" to count.toString())))
                         failure?.let { Text(prefs.tr(it)) }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             when {
-                                collection != null -> ParkTool(prefs.tr("取消"), R.drawable.close_action) { collection?.cancel() }
-                                loaded == false -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { attempt++ }
-                                failure != null -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { collect(shouldPlay, retry = true) }
+                                collection != null -> OutlinedButton(onClick = { collection?.cancel() }) { Text(prefs.tr("取消")) }
+                                loaded == false -> TextButton(onClick = { attempt++ }) { Text(prefs.tr("重试")) }
+                                failure != null -> FilledTonalButton(onClick = { collect(shouldPlay, retry = true) }) { Text(prefs.tr("重试")) }
                                 saved == null -> Button(enabled = loaded == true, onClick = { collect(true) }) {
                                     Icon(painterResource(R.drawable.play_action), contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
@@ -156,8 +153,8 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                                     Spacer(Modifier.width(4.dp))
                                     Text(prefs.tr("继续播放"))
                                 }
-                                if (failure == null) ParkTool(prefs.tr("更新列表"), R.drawable.refresh_action, enabled = !prefs.incognito) {
-                                    collect(false)
+                                if (failure == null) OutlinedButton(enabled = !prefs.incognito, onClick = { collect(false) }) {
+                                    Text(prefs.tr("更新列表"))
                                 }
                             }
                         }
@@ -171,9 +168,10 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
 
 @Composable
 private fun PlaylistHeader(title: String, prefs: ReaderPreferences, close: () -> Unit, action: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = ParkGap.xs), verticalAlignment = Alignment.CenterVertically) {
-        ParkBackButton(prefs, onClick = close)
-        ParkBarTitle(title)
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = close) { Icon(painterResource(R.drawable.back_action), prefs.tr("返回")) }
+        Text(title, Modifier.weight(1f).padding(start = 20.dp), style = MaterialTheme.typography.titleMedium,
+            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         action?.invoke()
     }
 }

@@ -1,9 +1,5 @@
 import Foundation
 
-public extension Notification.Name {
-  static let parkSiteAccountChanged = Notification.Name("ParkSiteAccountChanged")
-}
-
 /// 保留插件选项的 JSON 类型。数字、开关及多选值按原类型传回站点。
 public enum PluginOptionValue: Hashable, Sendable, Codable {
   case text(String), number(Decimal), flag(Bool), list([PluginOptionValue]), none
@@ -144,11 +140,9 @@ extension ProgressSession {
 
   public func signIn(_ library: SourceLibrary, source: String, values: [String: String]) async throws -> SiteAccount {
     let root = directory
-    let account = try await run { _, request in
+    return try await run { _, request in
       try library.service(directory: root, request: request).signIn(source: source, values: values, request: request)
     }
-    await MainActor.run { NotificationCenter.default.post(name: .parkSiteAccountChanged, object: source) }
-    return account
   }
 
   public func signOut(_ library: SourceLibrary, source: String) async throws {
@@ -156,6 +150,5 @@ extension ProgressSession {
     try await run { _, request in
       try library.service(directory: root, request: request).signOut(source: source, request: request)
     }
-    await MainActor.run { NotificationCenter.default.post(name: .parkSiteAccountChanged, object: source) }
   }
 }

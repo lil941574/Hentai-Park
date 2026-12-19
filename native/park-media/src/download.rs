@@ -213,17 +213,6 @@ pub async fn game_file(
     direct_file(transport, session, line, dir, "file", cancel, true, None, progress).await
 }
 
-enum DirectFailure {
-    Transfer(park_net::Error),
-    Permanent(Error),
-}
-
-impl From<Error> for DirectFailure {
-    fn from(error: Error) -> Self {
-        Self::Permanent(error)
-    }
-}
-
 async fn direct_file(
     transport: &Transport,
     session: &Session,
@@ -235,29 +224,6 @@ async fn direct_file(
     selection: Option<&Value>,
     progress: Option<GameProgress<'_>>,
 ) -> Result<PathBuf> {
-    let mut retries = crate::read_retry::MediaReadRetries::default();
-    loop {
-        // 每次先关闭上次的文件和响应，再用当前文件长度及校验标记决定是否续传。
-        match direct_attempt(transport, session, line, dir, name, cancel, game, selection, progress).await {
-            Ok(path) => return Ok(path),
-            Err(DirectFailure::Permanent(error)) => return Err(error),
-            Err(DirectFailure::Transfer(error)) if game => return Err(net(error)),
-            Err(DirectFailure::Transfer(error)) => retries.wait(error, cancel).await.map_err(net)?,
-        }
-    }
-}
-
-async fn direct_attempt(
-    transport: &Transport,
-    session: &Session,
-    line: &VideoSource,
-    dir: &Path,
-    name: &str,
-    cancel: &CancellationToken,
-    game: bool,
-    selection: Option<&Value>,
-    progress: Option<GameProgress<'_>>,
-) -> std::result::Result<PathBuf, DirectFailure> {
     let path = file(dir, &format!("{name}.part"))?;
     let journal = format!("{name}.part.json");
     let info = file(dir, &journal)?;
@@ -296,33 +262,29 @@ async fn direct_attempt(
         connect_address: None,
         follow_redirects: true,
     };
-    let timeout = Duration::from_secs(if game { 3600 } else { 15 });
     let mut response = transport
         .open_media(
             session,
             &line.domains,
             request,
-            timeout,
+            Duration::from_secs(3600),
             cancel,
             line.session_scope,
         )
         .await
-        .map_err(DirectFailure::Transfer)?;
-    if crate::read_retry::transient_status(response.status) {
-        return Err(DirectFailure::Transfer(park_net::Error::Network));
-    }
+        .map_err(net)?;
     if response
         .headers
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| v != "identity")
     {
-        return Err(Error::Unavailable.into());
+        return Err(Error::Unavailable);
     }
     if game {
         let mime = response.headers.get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
         if response.status.as_u16() != 200 || mime.starts_with("text/") || mime.contains("json") || mime.contains("html") {
-            return Err(Error::Unavailable.into());
+            return Err(Error::Unavailable);
         }
     }
     let current = response
@@ -359,11 +321,11 @@ async fn direct_attempt(
                     && (Some(current.as_str()) != validator
                         || old["length"].as_u64() != Some(length))
             {
-                return Err(Error::Unavailable.into());
+                return Err(Error::Unavailable);
             }
             Some(length)
         }
-        _ => return Err(Error::Unavailable.into()),
+        _ => return Err(Error::Unavailable),
     };
     let mut output = io(fs::OpenOptions::new()
         .create(true)
@@ -379,19 +341,10 @@ async fn direct_attempt(
             .as_bytes(),
     )?;
     let mut last_report = None;
-    if !game {
-        response.idle_timeout(timeout);
-    }
-    while let Some(data) = response.next_chunk().await.map_err(DirectFailure::Transfer)? {
-        if data.is_empty() {
-            continue;
-        }
-        if !game {
-            response.idle_timeout(timeout);
-        }
+    while let Some(data) = response.next_chunk().await.map_err(net)? {
         offset = offset.checked_add(data.len() as u64).ok_or(Error::Limit)?;
         if length.is_some_and(|n| offset > n) {
-            return Err(Error::Unavailable.into());
+            return Err(Error::Unavailable);
         }
         io(output.write_all(&data))?;
         if let Some(report)=progress {
@@ -401,7 +354,7 @@ async fn direct_attempt(
         }
     }
     if offset == 0 || length.is_some_and(|n| offset != n) {
-        return Err(DirectFailure::Transfer(park_net::Error::Network));
+        return Err(Error::Unavailable);
     }
     io(output.sync_all())?;
     drop(output);
@@ -410,7 +363,7 @@ async fn direct_attempt(
     let text = String::from_utf8_lossy(&prefix);
     let text = text.trim_start();
     if text.starts_with('<') || text.starts_with('{') || text.starts_with("#EXTM3U") {
-        return Err(Error::Unavailable.into());
+        return Err(Error::Unavailable);
     }
     Ok(path)
 }

@@ -44,10 +44,10 @@ import uniffi.park_ffi.ReverseQuery
 private data class MatchPage(val rows:List<JSONObject> = emptyList(),val busy:Boolean=true,
     val problem:String?=null,val more:Boolean=false,val cancelled:Boolean=false)
 
-internal data class BrowserReversePending(val key:String,val query:ReverseQuery,val picture:SearchPicture)
+private data class BrowserReversePending(val key:String,val query:ReverseQuery,val picture:SearchPicture)
 
 @Composable
-internal fun BrowserReversePage(
+private fun BrowserReversePage(
     pending:BrowserReversePending,
     prefs:ReaderPreferences,
     cancel:()->Unit,
@@ -69,12 +69,10 @@ internal fun BrowserReversePage(
     val field=pending.query.browserFileField() ?: return
     val resultPath=pending.query.browserResultPath() ?: return
     val resultQuery=pending.query.browserResultQuery() ?: return
-    // The upload host is validated separately against the plugin domains in ReverseQuery.
-    // Permit only the declared upload endpoint in addition to the original document scope.
     fun allowed(raw:String):Boolean=try{
         val u=Uri.parse(raw); val host=u.host ?: return false
         u.scheme.equals("https",true) && (u.port==-1 || u.port==443) &&
-            u.userInfo==null && (raw==uploadUrl || host==Uri.parse(pageUrl).host || host.endsWith("."+(Uri.parse(pageUrl).host ?: "")))
+            u.userInfo==null && (host==Uri.parse(pageUrl).host || host.endsWith("."+(Uri.parse(pageUrl).host ?: "")))
     }catch(_:Exception){false}
     Dialog(onDismissRequest=cancel,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)){
         Surface(Modifier.fillMaxSize()){
@@ -112,7 +110,7 @@ internal fun BrowserReversePage(
                                     val finalUrl = view.url ?: return@waitForChallengeDocument
                                     val current=Uri.parse(finalUrl)
                                     val isResult=current.path==resultPath && !current.getQueryParameter(resultQuery).isNullOrBlank()
-                                    if(isResult && posted && !sent){
+                                    if(isResult && !sent){
                                         sent=true
                                         view.evaluateJavascript("document.documentElement.outerHTML"){encoded->
                                             try{
@@ -121,35 +119,26 @@ internal fun BrowserReversePage(
                                                 complete(finalUrl,html)
                                             }catch(_:Exception){failed=true}
                                         }
-                                    }else if(!posted && current.host==Uri.parse(pageUrl).host){
+                                    }else if(!posted){
                                         posted=true
                                         val bytes = pending.picture.png
                                         val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                                        val uploadToken = java.util.UUID.randomUUID().toString()
                                         val script = """
                                             (() => {
-                                              if (location.href !== ${JSONObject.quote(finalUrl)}) return false;
                                               const raw = atob(${JSONObject.quote(encoded)});
                                               const data = new Uint8Array(raw.length);
                                               for (let i = 0; i < raw.length; i++) data[i] = raw.charCodeAt(i);
-                                              const form = document.createElement('form');
-                                              form.method = 'POST';
-                                              form.enctype = 'multipart/form-data';
-                                              form.action = ${JSONObject.quote(uploadUrl)};
-                                              const field = document.createElement('input');
-                                              field.type = 'file';
-                                              field.name = ${JSONObject.quote(field)};
-                                              const transfer = new DataTransfer();
-                                              transfer.items.add(new File([data], 'image.png', {type:'image/png'}));
-                                              field.files = transfer.files;
-                                              form.append(field);
-                                              form.hidden = true;
-                                              document.body.append(form);
-                                              HTMLFormElement.prototype.submit.call(form);
-                                              return true;
+                                              const form = new FormData();
+                                              form.append(${JSONObject.quote(field)}, new Blob([data], {type:'image/png'}), 'image.png');
+                                              fetch(${JSONObject.quote(uploadUrl)}, {method:'POST', body:form, credentials:'include'})
+                                                .then(async response => { const html = await response.text(); history.replaceState({}, '', response.url); document.open(); document.write(html); document.close(); document.documentElement.setAttribute('data-park-reverse-upload', ${JSONObject.quote(uploadToken)}); })
+                                                .catch(() => { location.href = ${JSONObject.quote(uploadUrl)}; });
                                             })()
                                         """.trimIndent()
-                                        evaluateJavascript(script) { value ->
-                                            if (currentDocument() && value != "true") failed = true
+                                        evaluateJavascript(script, null)
+                                        waitForWrittenDocument(view, uploadToken, currentDocument) { writtenUrl ->
+                                            if (allowed(writtenUrl)) processDocument(view, writtenUrl) else failed = true
                                         }
                                     }
                                     }
@@ -451,7 +440,7 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
                 picture?.let{Image(it.bitmap.asImageBitmap(),tr("待反搜图片"),Modifier.fillMaxWidth().heightIn(max=220.dp)
                     .clickable{picker.launch("image/*")})}
                 FlowRow {
-                    ParkTool(tr("选择图片"), R.drawable.album_action) { picker.launch("image/*") }
+                    TextButton(onClick={picker.launch("image/*")}){Text(tr("选择图片"))}
                     TextButton(enabled = !preparing, onClick = {
                         val manager = context.getSystemService(android.content.ClipboardManager::class.java)
                         val clip = manager?.primaryClip
@@ -459,7 +448,7 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
                             clip.getItemAt(0).uri?.takeIf { it.scheme == "content" } else null
                         if (uri == null) clipboardError = true else prepare { readSearchPicture(context.contentResolver, uri) }
                     }) { Text(tr("粘贴图片")) }
-                    ParkTool(tr("反搜历史"), R.drawable.restore_order, enabled = !preparing && pages.values.none { it.busy }) { historyOpen = true }
+                    TextButton(enabled = !preparing && pages.values.none { it.busy }, onClick = { historyOpen = true }) { Text(tr("反搜历史")) }
                     if(picture!=null){
                         TextButton(onClick={crop=true}){Text(tr("裁剪图片"))}
                         TextButton(onClick={preparation?.cancel();preparing=false;picture=null;clear()}){Text(tr("移除图片"))}
@@ -534,7 +523,7 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 for(site in withResults) {
                     val key=site.getString("key")
-                    ParkTab(site.optString("name",key), key == active) { visibleEngine = key }
+                    FilterChip(key==active,{visibleEngine=key},{Text(site.optString("name",key))})
                 }
             }
         }

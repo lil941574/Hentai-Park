@@ -1,5 +1,4 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { isIPv4, isIPv6 } from 'node:net';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 type Session = {
@@ -25,69 +24,6 @@ export interface SessionOptions {
   allowedOrigin?: string;
   securitySettings?: () => SecuritySettingsSnapshot;
   saveAppLockPinHash?: (hash: string | null) => void;
-}
-
-export class SessionConfigError extends Error {
-  readonly code: 'INVALID_SESSION_MODE' | 'INVALID_HOST' | 'INVALID_AUTH_TOKEN' | 'INVALID_ALLOWED_ORIGIN';
-
-  constructor(code: SessionConfigError['code']) {
-    super(code);
-    this.code = code;
-  }
-}
-
-function privateAddress(address: string) {
-  // A dual-stack listener may report IPv4 peers as IPv4-mapped IPv6.
-  const hostname = address.replace(/^::ffff:/, '');
-  if (isIPv6(hostname)) return hostname === '::1' || /^f[cd][0-9a-f]{2}:/.test(hostname);
-  if (!isIPv4(hostname)) return false;
-  const [a, b] = hostname.split('.').map(Number);
-  return (
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
-  );
-}
-
-function privateHost(hostname: string) {
-  if (hostname === 'localhost') return true;
-  if (hostname.startsWith('[')) {
-    const ip = hostname.slice(1, -1);
-    return !ip.startsWith('::ffff:') && privateAddress(ip);
-  }
-  return privateAddress(hostname);
-}
-
-// Use the configured browser origin, never forwarding headers or the container's listen address.
-export function serverOrigin(value?: string): URL {
-  // Check the raw authority too: URL normalizes dot segments and abbreviated IPv4 addresses.
-  const authority = value?.match(/^https?:\/\/(\[[a-f\d:.]+\]|[^:/?#@\\\s%,*]+)(?::\d+)?\/?$/i);
-  const url = URL.parse(value ?? '');
-  if (
-    !authority ||
-    !url ||
-    url.port === '0' ||
-    (isIPv4(url.hostname) && authority[1] !== url.hostname) ||
-    (url.protocol === 'http:' && !privateHost(url.hostname))
-  ) {
-    throw new SessionConfigError('INVALID_ALLOWED_ORIGIN');
-  }
-  return url;
-}
-
-export function validateCredential(token?: string) {
-  if (
-    !token ||
-    token.trim().length < 16 ||
-    token.length > 4096 ||
-    /[\r\n]/.test(token) ||
-    token === 'replace-with-at-least-32-random-characters' ||
-    token === 'replace-with-your-own-long-random-credential'
-  ) {
-    throw new SessionConfigError('INVALID_AUTH_TOKEN');
-  }
 }
 
 const failure = (statusCode: number, code: string) =>
@@ -134,16 +70,12 @@ export function installSessions(
   const mode = options.sessionMode ?? (process.env.WEB_SESSION_MODE === 'server' ? 'server' : 'local');
   const sessions = new Map<string, Session>();
   const attached = new WeakMap<FastifyRequest, Session>();
-  const credential = options.authToken ?? process.env.AUTH_TOKEN;
-  const configured = options.allowedOrigin ?? process.env.WEB_ALLOWED_ORIGIN;
-  const external = mode === 'server' && configured ? serverOrigin(configured) : undefined;
-  const secure = external?.protocol === 'https:' ? '; Secure' : '';
-  if (mode === 'server') validateCredential(credential);
+  const secure = mode === 'server' ? '; Secure' : '';
 
   const canLock = (security?: SecuritySettingsSnapshot) =>
     Boolean(
       security?.appLockEnabled &&
-        (Boolean(security.appLockPinHash) || mode === 'server' || Boolean(credential)),
+        (Boolean(security.appLockPinHash) || mode === 'server' || Boolean(options.authToken ?? process.env.AUTH_TOKEN)),
     );
 
   const create = (reply: FastifyReply, startLocked = false) => {
@@ -174,29 +106,19 @@ export function installSessions(
     if (security?.appLockPinHash && verifyAppLockPin(supplied, security.appLockPinHash)) {
       return true;
     }
-    return Boolean(
-      credential &&
-      Buffer.byteLength(supplied) === Buffer.byteLength(credential) &&
-      timingSafeEqual(Buffer.from(supplied), Buffer.from(credential)),
-    );
+    const expected = options.authToken ?? process.env.AUTH_TOKEN;
+    if (
+      expected &&
+      Buffer.byteLength(supplied) === Buffer.byteLength(expected) &&
+      timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
+    ) {
+      return true;
+    }
+    return false;
   };
 
   app.addHook('onRequest', async (request, reply) => {
     const path = request.url.split('?')[0]!;
-    let expected = external?.origin ?? configured;
-    if (mode === 'server' && external?.protocol !== 'https:' && path !== '/health') {
-      // Direct HTTP only. Never infer a public origin from Host or forwarding headers.
-      const host = request.headers.host;
-      const direct = host && URL.parse(`http://${host}`);
-      if (
-        !direct || direct.host !== host || direct.port === '0' ||
-        !privateHost(direct.hostname) || !privateAddress(request.ip) ||
-        (external && direct.origin !== external.origin)
-      ) {
-        throw failure(403, 'ORIGIN_FORBIDDEN');
-      }
-      expected = direct.origin;
-    }
     if (!path.startsWith('/api/v1/')) return;
     if (request.headers['sec-fetch-site'] === 'cross-site') throw failure(403, 'ORIGIN_FORBIDDEN');
     if (mode === 'local') {
@@ -244,8 +166,9 @@ export function installSessions(
 
     const write = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
     if (write) {
+      const configured = options.allowedOrigin ?? process.env.WEB_ALLOWED_ORIGIN;
       const origin = request.headers.origin;
-      expected ??= `${request.protocol}://${request.headers.host}`;
+      const expected = configured ?? `${request.protocol}://${request.headers.host}`;
       if ((origin !== undefined && origin !== expected) || (mode === 'server' && !origin)) {
         throw failure(403, 'ORIGIN_FORBIDDEN');
       }
@@ -266,7 +189,7 @@ export function installSessions(
       authenticated: Boolean(current),
       locked: Boolean(current?.locked),
       hasPin: Boolean(security?.appLockPinHash),
-      hasInstanceCredential: Boolean(credential),
+      hasInstanceCredential: Boolean(options.authToken ?? process.env.AUTH_TOKEN),
       csrfToken: current?.csrf,
     };
   };
@@ -296,10 +219,20 @@ export function installSessions(
   app.post('/api/v1/session/login', async (request, reply) => {
     const body = request.body as { token?: unknown } | undefined;
     const security = options.securitySettings?.();
-    if (mode === 'server' || canLock(security)) {
+    if (mode === 'server') {
+      const expected = options.authToken ?? process.env.AUTH_TOKEN;
       const supplied = typeof body?.token === 'string' ? body.token : '';
-      // A PIN unlocks an existing session, never a new server login.
-      if (!verifyCredential(supplied, mode === 'local' ? security : undefined)) throw failure(401, 'AUTH');
+      if (
+        !expected ||
+        supplied.length > 4096 ||
+        Buffer.byteLength(supplied) !== Buffer.byteLength(expected) ||
+        !timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
+      ) {
+        throw failure(401, 'AUTH');
+      }
+    } else if (canLock(security)) {
+      const supplied = typeof body?.token === 'string' ? body.token : '';
+      if (!verifyCredential(supplied, security)) throw failure(401, 'AUTH');
     }
     const previous = attached.get(request);
     if (previous && previous.locked) {

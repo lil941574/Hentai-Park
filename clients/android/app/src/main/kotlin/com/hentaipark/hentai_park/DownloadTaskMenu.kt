@@ -59,8 +59,10 @@ internal fun rememberDownloadInfo(store: ProgressStore, row: LibraryWork, online
 }
 
 @Composable
-internal fun DownloadTaskStatus(row: LibraryWork, info: DownloadRowInfo?, online: Boolean,
-                               prefs: ReaderPreferences, sourceBadge: @Composable () -> Unit) {
+internal fun DownloadTaskStatus(store: ProgressStore, row: LibraryWork, info: DownloadRowInfo?,
+                               online: Boolean, prefs: ReaderPreferences, selecting: Boolean,
+                               sourceBadge: (@Composable () -> Unit)? = null) {
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val known = info != null && info.total > 0uL
     val fraction = if (known) (info!!.done.toDouble()/info.total.toDouble()).coerceIn(0.0,1.0).toFloat() else 0f
@@ -81,41 +83,31 @@ internal fun DownloadTaskStatus(row: LibraryWork, info: DownloadRowInfo?, online
         4 -> prefs.tr("失败：{value0}",mapOf("value0" to info?.error.orEmpty()))
         else -> prefs.tr("未完成")
     }
-    val chapters = if (info != null && info.chapters.size > 1)
-        prefs.tr(if (row.media=="video") "{value0}/{value1} 集" else "{value0}/{value1} 章",
-            mapOf("value0" to info.completed.size.toString(), "value1" to info.chapters.size.toString())) else null
-    Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+    if (sourceBadge == null) Text(status,style=MaterialTheme.typography.labelSmall)
+    else Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(6.dp)) {
         sourceBadge()
-        Text(listOfNotNull(status,chapters).joinToString(" · "),style=MaterialTheme.typography.bodySmall,
-            color=if(state==4) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(status,style=MaterialTheme.typography.labelMedium, color=if(state==4) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    if(info!=null && info.chapters.size>1) Text(prefs.tr(if(row.media=="video") "{value0}/{value1} 集" else "{value0}/{value1} 章",
+        mapOf("value0" to info.completed.size.toString(), "value1" to info.chapters.size.toString())),style=MaterialTheme.typography.labelSmall)
     if(state==1 || state==2 && known) {
-        if(known) LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth().height(3.dp),
-            strokeCap=androidx.compose.ui.graphics.StrokeCap.Butt, gapSize=0.dp, drawStopIndicator={})
+        if(known) LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth())
         else LinearProgressIndicator(Modifier.fillMaxWidth())
     }
-}
-
-@Composable
-internal fun DownloadTaskAction(store: ProgressStore, row: LibraryWork, state: Int?, prefs: ReaderPreferences) {
-    if (state != 1 && state != 2 && state != 4) return
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    var saving by remember(row) { mutableStateOf(false) }
-    FilledTonalIconButton(enabled=!saving,onClick={
+    if(!selecting && state in listOf(1,2,4)) {
+        var failed by remember(row) { mutableStateOf(false) }
+        var saving by remember { mutableStateOf(false) }
+        OutlinedButton(enabled=!saving,onClick={
             saving=true
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) { store.setDownloadQueued(row.source,row.workId,state!=1) }
                     DownloadChanges.notifyQueued()
-                } catch (_:StorageException) {
-                    android.widget.Toast.makeText(context, prefs.tr("保存失败，请重试"), android.widget.Toast.LENGTH_SHORT).show()
-                }
+                } catch (_:StorageException) { failed=true }
                 finally { saving=false }
             }
-    }) {
-        Icon(painterResource(if (state == 1) R.drawable.pause_action else R.drawable.play_action),
-            prefs.tr(if (state == 1) "暂停" else "继续"), Modifier.size(20.dp))
+        }) { Text(prefs.tr(if(state==1) "暂停" else "继续")) }
+        if(failed) Text(prefs.tr("保存失败，请重试"))
     }
 }
 

@@ -1,4 +1,3 @@
-import { uuid } from './uuid.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { confirmAction, showToast } from '@hentai-park/design-system';
@@ -461,7 +460,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           quote: body.slice(offset, endOffset),
           note: noteText,
           bookmark,
-          requestKey: uuid(),
+          requestKey: crypto.randomUUID(),
         }),
       });
       await refresh();
@@ -494,7 +493,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
       if (!note) throw Error(t('标注已变化，请刷新后重试。'));
       await request('/api/v1/novel-notes/' + encodeURIComponent(id), {
         method: 'DELETE',
-        body: JSON.stringify({ version: note.version, requestKey: uuid() }),
+        body: JSON.stringify({ version: note.version, requestKey: crypto.randomUUID() }),
       });
       await refresh();
     } catch (error) {
@@ -608,7 +607,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
     try {
       const result = await request<{ version: number }>('/api/v1/settings', {
         method: 'PATCH',
-        body: JSON.stringify({ settings: { novelSpeechRate: speechRate }, version: settingsVersion.current, requestKey: uuid() }),
+        body: JSON.stringify({ settings: { novelSpeechRate: speechRate }, version: settingsVersion.current, requestKey: crypto.randomUUID() }),
       });
       settingsVersion.current = result.version;
       setNotice(t('朗读速度已保存。'));
@@ -938,13 +937,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           </button>
           <button
             type="button"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(activeSelection.quote);
-                showToast(t('已复制文字'), 'success');
-              } catch {
-                showToast(t('复制失败，请重试'), 'danger');
-              }
+            onClick={() => {
+              void navigator.clipboard.writeText(activeSelection.quote).then(() => showToast(t('已复制文字'), 'success'));
             }}
           >
             {t('复制')}

@@ -1,6 +1,6 @@
 use crate::{ProgressStore, Request, StorageError};
 use park_storage::backup::{self, Scope};
-use std::{path::Path, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 #[derive(uniffi::Enum)]
 pub enum KeywordHistoryEdit {
@@ -49,13 +49,12 @@ impl ProgressStore {
         file: String,
         polyfills: String,
         browser: Box<dyn crate::RecoveryBrowser>,
-        password: Option<String>,
         request: Arc<Request>,
     ) -> Result<Vec<RestoredSource>, StorageError> {
         use park_storage::recovery;
         request.check()?;
-        let decoded = backup::DecodedBackup::open(Path::new(&file), password.as_deref(),
-            || request.cancelled.is_cancelled())?;
+        let src = fs::File::open(file).map_err(|_| StorageError::IoFailure)?;
+        let decoded = backup::DecodedBackup::read(src, || request.cancelled.is_cancelled())?;
         let _gate = recovery::gate(&self.root, true)?;
         let mut db = self.lock()?;
         let bridge = crate::recovery::Browser(browser.as_ref());
@@ -80,12 +79,11 @@ impl ProgressStore {
         &self,
         file: String,
         registry: String,
-        password: Option<String>,
         request: Arc<Request>,
     ) -> Result<(), StorageError> {
         request.check()?;
-        let decoded = backup::DecodedBackup::open(Path::new(&file), password.as_deref(),
-            || request.cancelled.is_cancelled())?;
+        let input = fs::File::open(file).map_err(|_| StorageError::IoFailure)?;
+        let decoded = backup::DecodedBackup::read(input, || request.cancelled.is_cancelled())?;
         let _gate = park_storage::recovery::gate(&self.root, true)?;
         let mut db = self.lock()?;
         park_storage::recovery::recover(&self.root, &db, None)?;
@@ -103,7 +101,6 @@ impl ProgressStore {
         settings: bool,
         sources: bool,
         registry: String,
-        password: Option<String>,
         request: Arc<Request>,
     ) -> Result<String, StorageError> {
         let _gate = park_storage::recovery::gate(&self.root, true)?;
@@ -119,7 +116,6 @@ impl ProgressStore {
             settings,
             sources,
             &installed,
-            password.as_deref(),
             || request.cancelled.is_cancelled(),
         )?)
     }
@@ -131,7 +127,6 @@ impl ProgressStore {
         library: bool,
         settings: bool,
         sources: bool,
-        password: Option<String>,
         request: Arc<Request>,
     ) -> Result<String, StorageError> {
         let scope = scope.into();
@@ -146,7 +141,6 @@ impl ProgressStore {
             library,
             settings,
             sources,
-            password.as_deref(),
             || request.cancelled.is_cancelled(),
         )?)
     }
@@ -233,7 +227,7 @@ impl ProgressStore {
         if !values.iter().all(|(name, value)| {
             matches!(name.as_str(), "librarySort" | "librarySortAsc" | "libraryFilterUnread"
                 | "libraryFilterDownloaded" | "libraryFilterKind" | "libraryFilterSources"
-                | "gridColumns" | "badgeSource" | "badgeUnread" | "badgeDownloaded" | "badgeFavorite")
+                | "gridColumns" | "badgeSource" | "badgeUnread" | "badgeDownloaded")
                 && park_domain::settings::valid(name, value)
         }) {
             return Err(StorageError::InvalidBackup);

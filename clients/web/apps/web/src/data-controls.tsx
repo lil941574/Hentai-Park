@@ -1,4 +1,3 @@
-import { uuid } from './uuid.js';
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, ApiError, historyScopeKey, request, type DownloadTask, type HistoryEntry, type ImageTransform } from './api.js';
@@ -34,7 +33,7 @@ type OfflineContent = {
   files: Array<{ id: number; url: string; kind: string }>;
 };
 
-const key = () => uuid();
+const key = () => crypto.randomUUID();
 const changed = () => window.dispatchEvent(new Event('hp:invalidate'));
 const message = (reason: unknown) => (reason instanceof Error ? reason.message : t('操作未完成，请重试。'));
 

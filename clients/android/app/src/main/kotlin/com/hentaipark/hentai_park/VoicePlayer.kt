@@ -50,37 +50,6 @@ private fun clockLabel(ms:Long):String {
     return "%d:%02d".format(seconds/60,seconds%60)
 }
 
-// 原生解析按开始时间稳定排序。跳过尚未开始的字幕，重叠时仍取最后一条有效字幕。
-internal fun voiceCueAt(cues: List<VoiceCue>, position: Long): Int {
-    var low = 0
-    var high = cues.size
-    while (low < high) {
-        val mid = (low + high) ushr 1
-        if (cues[mid].startMs <= position) low = mid + 1 else high = mid
-    }
-    for (i in low - 1 downTo 0) {
-        if ((cues[i].endMs ?: Long.MAX_VALUE) > position) return i
-    }
-    return -1
-}
-
-@Composable
-private fun VoiceTimeline(position: LongState, prefix: Long, total: Long?, ready: Boolean, seek: (Long) -> Unit) {
-    val elapsed = prefix + position.longValue
-    val label = remember(elapsed / 1000, total) {
-        clockLabel(elapsed) + " / " + (total?.let(::clockLabel) ?: "—")
-    }
-    Text(label)
-    if (total == null || total <= 0) return
-    var drag by remember(total) { mutableStateOf<Float?>(null) }
-    Slider(value=drag ?: (elapsed.toFloat()/total).coerceIn(0f,1f),onValueChange={drag=it},enabled=ready,
-        onValueChangeFinished={
-            val dest=((drag ?: 0f)*total).toLong().coerceIn(0,total)
-            drag=null
-            seek(dest)
-        })
-}
-
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:String,work:String,title:String,
@@ -95,16 +64,9 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
     var joined by rememberSaveable { mutableStateOf(false) }
     val durations=remember { mutableStateMapOf<String,Long>() }
     var requestPosition by remember { mutableStateOf<Long?>(null) }
-    val clock=remember(track.id){mutableLongStateOf(0)}
-    var position by clock
+    var position by remember(track.id){mutableLongStateOf(0)}
     var ready by remember(track.id){mutableStateOf(false)}
     var failed by remember(track.id){mutableStateOf(false)}
-    var original by remember(track.id){mutableStateOf<PlaybackConfirmation?>(null)}
-    DisposableEffect(original) {
-        val ticket = original
-        onDispose { ticket?.session?.close() }
-    }
-    var problem by remember(track.id){mutableStateOf<SourceFailure?>(null)}
     var playing by remember(track.id){mutableStateOf(false)}
     var retry by remember{mutableIntStateOf(0)}
     var player by remember{mutableStateOf<ExoPlayer?>(null)}
@@ -153,7 +115,7 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
         var engine:ExoPlayer?=null
         var started=false
         try{
-            original=null;problem=null;failed=false;ready=false;playing=false
+            failed=false;ready=false;playing=false
             val saved=writer.resume()
             val offset=requestPosition ?: saved
             requestPosition=null
@@ -170,10 +132,7 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
             p.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),true)
             p.addListener(object:Player.Listener{
                 override fun onIsPlayingChanged(isPlaying:Boolean){playing=isPlaying}
-                override fun onPlayerError(error:PlaybackException){
-                    if(started) requestPosition=p.currentPosition.coerceAtLeast(0)
-                    problem=streamFailure(route);failed=true;ready=false
-                }
+                override fun onPlayerError(error:PlaybackException){failed=true;ready=false}
                 override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){
                     if(reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)wanted=playWhenReady
                 }
@@ -195,11 +154,7 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
                 delay(300)
             }
         }catch(e:CancellationException){throw e}
-        catch(e:Exception){
-            if(e is SourceFailure.ConfirmationRequired) original=request.takePlaybackConfirmation()
-            problem=e as? SourceFailure
-            failed=true
-        }
+        catch(_:Exception){failed=true}
         finally{
             request.cancel()
             engine?.let{p->
@@ -248,13 +203,13 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
         },confirmButton={TextButton(onClick={details=false}){Text(prefs.tr("关闭"))}})
     }
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal=16.dp)){
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            ParkBarTitle(title)
+        Row{
             IconButton(onClick={list=!list}){Icon(painterResource(R.drawable.list_action),prefs.tr("选集"))}
             IconButton(onClick={details=true}){Icon(painterResource(R.drawable.settings_info),prefs.tr("作品详情"))}
             IconButton(onClick={settings=!settings}){Icon(painterResource(R.drawable.tune),prefs.tr("播放设置"))}
         }
-        Text(track.name,style=MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title,style=MaterialTheme.typography.titleLarge)
+        Text(track.name,style=MaterialTheme.typography.titleMedium)
         if(list){
             LazyColumn{itemsIndexed(tracks){i,t->TextButton(onClick={select(i,0);list=false}){Text(t.name)}}}
             return@Column
@@ -267,12 +222,13 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
             if(track.captions.size>1)track.captions.forEachIndexed{i,id->TextButton(onClick={caption=i}){Text(id)}}
         }
         if(backgroundError)Text(prefs.tr("后台播放不可用"))
-        if(failed){SourceRetry(source,prefs,problem,"媒体播放失败",original){retry++};return@Column}
+        if(failed){Failure("媒体播放失败",prefs::tr){retry++};return@Column}
         if(track.kind=="video")AndroidView(factory={PlayerView(it).apply{useController=false}},update={it.player=player},
             modifier=Modifier.fillMaxWidth().aspectRatio(16f/9f))
         val combined=joined && tracks.all{durations[it.id]!=null}
-        val prefix=if(combined)(0 until index).sumOf{durations.getValue(tracks[it].id)} else 0L
+        val prefix=if(combined)tracks.take(index).sumOf{durations.getValue(it.id)} else 0L
         val total=if(combined)tracks.sumOf{durations.getValue(it.id)} else durations[track.id]
+        var drag by remember(track.id,total){mutableStateOf<Float?>(null)}
         Row(Modifier.fillMaxWidth().padding(vertical=8.dp),horizontalArrangement=Arrangement.Center) {
             IconButton(enabled=index>0,onClick={select(index-1,0)}){
                 Icon(painterResource(androidx.media3.ui.R.drawable.exo_icon_previous),prefs.tr("上一集"))
@@ -284,27 +240,29 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
                 Icon(painterResource(androidx.media3.ui.R.drawable.exo_icon_next),prefs.tr("下一集"))
             }
         }
-        key(track.id) {
-            VoiceTimeline(clock,prefix,total,ready) { target ->
-                var dest=target
-                if(combined){
-                    var i=0
-                    while(i<tracks.lastIndex && dest>=durations.getValue(tracks[i].id)){dest-=durations.getValue(tracks[i].id);i++}
-                    select(i,dest)
-                }else select(index,dest)
-            }
+        Text(clockLabel(prefix+position)+" / "+(total?.let(::clockLabel) ?: "—"))
+        if(total!=null && total>0){
+            Slider(value=drag ?: ((prefix+position).toFloat()/total).coerceIn(0f,1f),onValueChange={drag=it},enabled=ready,
+                onValueChangeFinished={
+                    var dest=((drag ?: 0f)*total).toLong().coerceIn(0,total);drag=null
+                    if(combined){
+                        var i=0
+                        while(i<tracks.lastIndex && dest>=durations.getValue(tracks[i].id)){dest-=durations.getValue(tracks[i].id);i++}
+                        select(i,dest)
+                    }else select(index,dest)
+                })
         }
         if(captionError)Failure("加载失败",prefs::tr){captionRetry++}
         else {
-            val currentCue by remember(track.id){derivedStateOf{voiceCueAt(cues,position)}}
+            val currentCue=cues.indexOfLast{it.startMs<=position && (it.endMs ?: Long.MAX_VALUE)>position}
             val scroll=androidx.compose.foundation.lazy.rememberLazyListState()
-            val sections=if(joined)tracks.indices else index..index
+            val sections=if(joined)tracks else listOf(track)
             fun lines(t:VoiceTrack)=if(t.id==track.id)cues else captions[t.captions.firstOrNull()].orEmpty()
-            val startRow=if(joined)(0 until index).sumOf{1+lines(tracks[it]).size}+1 else 0
+            val startRow=if(joined)tracks.take(index).sumOf{1+lines(it).size}+1 else 0
             LaunchedEffect(startRow,currentCue){if(currentCue>=0)scroll.animateScrollToItem(startRow+currentCue)}
             LazyColumn(state=scroll){
-                for(i in sections){
-                    val t=tracks[i]
+                for(t in sections){
+                    val i=if(joined)tracks.indexOf(t) else index
                     if(joined)item{TextButton(onClick={select(i,0)}){Text(t.name)}}
                     itemsIndexed(lines(t)){n,cue->
                         TextButton(onClick={select(i,cue.startMs)}){ Text(cue.text,color=if(i==index && n==currentCue)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) }

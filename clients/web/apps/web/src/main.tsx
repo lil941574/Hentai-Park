@@ -1,4 +1,3 @@
-// 启动 Web 应用并订阅实例事件。验证完成由发起页面重读，避免全局刷新取消重试。
 import {
   StrictMode,
   Suspense,
@@ -629,8 +628,6 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     window.addEventListener('hp:invalidate', schedule);
     void refresh();
     const stop = subscribeEvents((event) => {
-      // 手动验证由原页面重读失败的那一项，保留各页已有的列表、分页和其他站点结果。
-      if (event.eventType === 'account.updated' && event.payload?.operation === 'sources.verify-browser') return;
       handleBrowseSessionEvent(event);
       if (
         event.eventType === 'subscription.updated' &&

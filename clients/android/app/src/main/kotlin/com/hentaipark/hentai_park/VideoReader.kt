@@ -39,6 +39,7 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import androidx.webkit.WebViewCompat
@@ -48,19 +49,7 @@ import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.*
 import uniffi.park_ffi.*
 
-internal fun restoredVideoLine(available: List<VideoLine>, previous: VideoLine?, index: Int): Int {
-    if (available.isEmpty()) return -1
-    if (previous != null) {
-        if (available.getOrNull(index)?.label == previous.label) return index
-        val moved = available.indexOfFirst { it.label == previous.label }
-        if (moved >= 0) return moved
-    }
-    return available.indexOfFirst { it.preferred }.coerceAtLeast(0)
-}
-
 internal object AndroidSources {
-    enum class Event { WEBVIEW, CHALLENGE, CONFIRM, READY, RETRY }
-    @Volatile internal var observer: ((String, Event) -> Unit)? = null
     private var service: SourceService? = null
     private var browser: AndroidSourceBrowser? = null
     private var activeProxy: String? = null
@@ -120,11 +109,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     private val maxEntries = 3
     private val idleEvictMs = 30_000L
     private val handler = Handler(Looper.getMainLooper())
-    // Admission is per WebView in execute(). Same-site readers share one page and queue.
-    @Volatile private var backgroundSince = 0L
-    @Volatile private var hiddenMillis = 0L
-    @Volatile private var foregroundEpoch = 0L
-    private fun visibleTime() = (backgroundSince.takeIf { it != 0L } ?: SystemClock.elapsedRealtime()) - hiddenMillis
+    private val slots = Semaphore(maxEntries, true)
     private val entries = LinkedHashMap<String, Entry>(8, 0.75f, true)
     private val pending = ConcurrentHashMap<String, CompletableFuture<String>>()
     private val pendingTasks = ConcurrentHashMap<String, (String) -> Unit>()
@@ -136,11 +121,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     private val reapRunnable = Runnable { reapIdle() }
 
     fun attach(owner: android.app.Activity) = handler.post {
-        if (backgroundSince != 0L) {
-            hiddenMillis += SystemClock.elapsedRealtime() - backgroundSince
-            backgroundSince = 0L
-            foregroundEpoch++
-        }
         activity = java.lang.ref.WeakReference(owner)
         entries.values.toList().forEach { entry ->
             mount(entry.view)
@@ -148,7 +128,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         }
     }
     fun detach() = handler.post {
-        if (backgroundSince == 0L) backgroundSince = SystemClock.elapsedRealtime()
         entries.values.forEach { (it.view.parent as? android.view.ViewGroup)?.removeView(it.view) }
         activity = null
     }
@@ -191,9 +170,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         var refreshing: Boolean = false,
         var generation: Long = 0,
         var documentRequest: String? = null,
-        var navigationUrl: String? = null,
         var documentStatus: Int = 200,
-        val documentStatuses: ConcurrentHashMap<String, Int> = ConcurrentHashMap(),
         var documentConsumed: Boolean = false,
         var documentDomains: org.json.JSONArray? = null,
         var inFlight: Int = 0,
@@ -239,56 +216,32 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         }
         try {
             if (result.isDone) return result.get()
+            val deadline = SystemClock.elapsedRealtime() + 35_000L
+            while (!slots.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+                if (result.isDone) return result.get()
+                if (SystemClock.elapsedRealtime() >= deadline) return "{\"error\":\"TIMEOUT\"}"
+            }
+            try {
             if (closed) return "{\"error\":\"CANCELLED\"}"
-            val deadline = visibleTime() + 35_000L
-            val epoch = foregroundEpoch
-            val mayRecover = input.optBoolean("foregroundRecovery") && !input.has("mediaSession")
-            fun submit(retry: Boolean) {
-                if (result.isDone || closed) {
-                    result.complete("{\"error\":\"CANCELLED\"}")
-                    return
-                }
-                if (retry && backgroundSince != 0L) {
-                    handler.postDelayed({ submit(true) }, 100)
-                    return
-                }
-                val attempt = CompletableFuture<String>()
-                result.thenAccept { attempt.complete(it) }
-                attempt.thenAccept { raw ->
-                    val interrupted = mayRecover && !retry && (epoch != foregroundEpoch || backgroundSince != 0L)
-                    val code = if (interrupted) runCatching { JSONObject(raw).optString("error") }.getOrNull() else null
-                    if (!result.isDone && code in setOf("NETWORK", "CONNECTION", "RECEIVE_TIMEOUT", "TIMEOUT")) {
-                        handler.post { submit(true) }
-                    } else result.complete(raw)
-                }
-                execute(source, input, attempt, deadline)
+            if (result.isDone) return result.get()
+            if (!handler.post { execute(source, payload, result) }) return "{\"error\":\"NETWORK\"}"
+            return try { result.get(35, TimeUnit.SECONDS) }
+            catch (_: Exception) {
+                result.complete("{\"error\":\"TIMEOUT\"}")
+                "{\"error\":\"TIMEOUT\"}"
             }
-            if (!handler.post { submit(false) }) return "{\"error\":\"NETWORK\"}"
-            val hardLimit = SystemClock.elapsedRealtime() + 45_000L
-            while (!result.isDone) {
-                val remaining = minOf(deadline - visibleTime(), hardLimit - SystemClock.elapsedRealtime())
-                if (remaining <= 0L) {
-                    result.complete("{\"error\":\"TIMEOUT\"}")
-                    break
-                }
-                try { return result.get(remaining, TimeUnit.MILLISECONDS) }
-                catch (_: java.util.concurrent.TimeoutException) { /* Recheck foreground time. */ }
-                catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    result.complete("{\"error\":\"CANCELLED\"}")
-                }
-            }
-            return result.get()
+            } finally { slots.release() }
         } finally { if (id.isNotEmpty()) activeRequests.remove(id, result) }
     }
 
-    private fun execute(source: String, input: JSONObject, result: CompletableFuture<String>, deadline: Long) {
+    private fun execute(source: String, payload: String, result: CompletableFuture<String>) {
         if (result.isDone) return
         if (closed) {
             result.complete("{\"error\":\"CANCELLED\"}")
             return
         }
         try {
+            val input = JSONObject(payload)
             val origin = input.getString("origin")
             val domains = input.optJSONArray("documentDomains") ?: input.optJSONArray("domains") ?: org.json.JSONArray()
             val host = Uri.parse(origin).host
@@ -312,7 +265,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             val old = entries[baseKey]
             if (input.optBoolean("resetContext") && old != null) {
                 if (old.inFlight > 0 || old.seeding) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    handler.postDelayed({ execute(source, payload, result) }, 50)
                     return
                 }
                 entries.remove(baseKey)
@@ -326,7 +279,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 }
                 evictExcess()
                 if (entries.size >= maxEntries) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    handler.postDelayed({ execute(source, payload, result) }, 50)
                     return
                 }
                 create(entryKey, source, mediaSession).also { entries[entryKey] = it }
@@ -349,7 +302,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 startNext(entry)
             } }
             entry.reads[result] = {
-                startRead(entry, input, domains, blankDocument, result, deadline)
+                startRead(entry, input, domains, blankDocument, result)
             }
             if (entry.reads.size == 1) startNext(entry)
         } catch (_: Exception) { result.complete("{\"error\":\"CONFIG\"}") }
@@ -363,7 +316,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     private fun startRead(
         entry: Entry, input: JSONObject, domains: org.json.JSONArray, blankDocument: Boolean,
-        result: CompletableFuture<String>, deadline: Long,
+        result: CompletableFuture<String>,
     ) {
         try {
             entry.documentDomains = domains
@@ -373,7 +326,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 if (it in setOf("omit", "same-origin", "include")) it else "include"
             }
             val customUa = input.optString("userAgent").takeIf { it.isNotBlank() }
-            AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.WEBVIEW)
             if (customUa != entry.userAgent) {
                 entry.view.settings.userAgentString = customUa ?: WebSettings.getDefaultUserAgent(context)
                 entry.userAgent = customUa
@@ -387,8 +339,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     result,
                     {
                         when {
-                            mediaSession == null -> readDocumentOrFetch(entry, input, domains, result,
-                                minOf(visibleTime() + 25_000L, deadline - 1_000L))
+                            mediaSession == null -> readDocumentOrFetch(entry, input, domains, result)
                             entry.ready && entry.mediaReadyGeneration == entry.generation ->
                                 fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
                             else -> waitForMediaDocument(entry, input, domains, result)
@@ -490,16 +441,11 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         }
     }
 
-    private fun documentKey(url: String): String = url.substringBefore('#')
-
     private fun navigateForTask(entry: Entry, targetUrl: String, task: PageTask, blankDocument: Boolean = false) {
         val switching = entry.origin != null
         entry.mediaReadyGeneration = -1
         entry.origin = targetUrl
         entry.documentRequest = targetUrl
-        entry.navigationUrl = targetUrl
-        entry.documentStatus = 200
-        entry.documentStatuses.remove(documentKey(targetUrl))
         entry.documentConsumed = false
         entry.refreshing = false
         entry.ready = false
@@ -523,7 +469,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     private fun finishEntry(entry: Entry) {
         entry.inFlight = (entry.inFlight - 1).coerceAtLeast(0)
         entry.lastUsedAt = SystemClock.elapsedRealtime()
-        scheduleReap()
+        handler.removeCallbacks(reapRunnable)
+        if (!closed && entries.isNotEmpty()) handler.postDelayed(reapRunnable, idleEvictMs)
     }
 
     private fun evictExcess() {
@@ -547,14 +494,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 destroyEntry(candidate)
             }
         }
-        scheduleReap()
-    }
-
-    private fun scheduleReap() {
-        handler.removeCallbacks(reapRunnable)
-        if (closed) return
-        val oldest = entries.values.filter { it.inFlight == 0 && !it.loading }.minOfOrNull { it.lastUsedAt } ?: return
-        handler.postDelayed(reapRunnable, (oldest + idleEvictMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+        if (!closed && entries.isNotEmpty()) handler.postDelayed(reapRunnable, idleEvictMs)
     }
 
     private fun destroyEntry(entry: Entry) {
@@ -595,37 +535,19 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             }
         }, "__parkFetchBridge")
         view.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
-                if (request.isForMainFrame) {
-                    entry.documentStatuses.remove(documentKey(request.url.toString()))
-                }
-                return null
-            }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 entry.generation++
-                entry.navigationUrl = url
-                // 主文档 HTTP 错误可能早于 onPageStarted 到达；保留同文档已记录状态，避免把 403/503 覆盖成 200。
-                entry.documentStatus = entry.documentStatuses[documentKey(url)] ?: 200
+                entry.documentStatus = 200
                 if (!entry.loading && entry.ready) {
                     entry.refreshing = true
                     entry.ready = false
-                    if (entry.documentRequest == null || entry.documentConsumed) {
-                        entry.documentConsumed = true
-                    }
+                    entry.documentConsumed = true
                 }
             }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
-                if (request.isForMainFrame) {
-                    val key = documentKey(request.url.toString())
-                    entry.documentStatuses[key] = response.statusCode
-                    if (entry.navigationUrl?.let(::documentKey) == key || entry.loading) {
-                        entry.documentStatus = response.statusCode
-                    }
-                }
+                if (request.isForMainFrame && (request.url.toString() == view.url || request.url.toString() == entry.documentRequest)) entry.documentStatus = response.statusCode
             }
             override fun onPageFinished(view: WebView, url: String) {
-                if (url != view.url || entries[entry.key] !== entry) return
-                entry.documentStatuses[documentKey(url)]?.let { entry.documentStatus = it }
                 if (entry.refreshing && !entry.loading) {
                     if (view.url != url) return
                     val current = Uri.parse(url)
@@ -654,7 +576,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (!request.isForMainFrame || (!entry.loading && !entry.refreshing)) return
-                if (entries[entry.key] !== entry || request.url.toString() != entry.navigationUrl) return
                 val refreshFailed = entry.refreshing
                 entry.refreshing = false
                 entry.loading = false
@@ -672,7 +593,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
-                if (!request.isForMainFrame && (url == "about:blank" || url == "about:srcdoc")) return false
+                if (!request.isForMainFrame && url == "about:blank") return false
                 if (!request.isForMainFrame && isCloudflareChallengeResource(url)) return false
                 val host = request.url.host.orEmpty()
                 val domains = entry.waiting.firstOrNull()?.domains ?: entry.documentDomains
@@ -713,35 +634,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     }
 
     private val firewallCheck = """
+        function verificationTitle(title) {
+            return /^(?:Just a moment(?:\.{3}|…)?\s*$|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(title.trim());
+        }
         function firewallBlocked(status, html) {
             return status === 403 && /cf-error-details/i.test(html) &&
                 /you have been blocked|why have i been blocked|error(?:\s+code)?[\s:]*10(?:0[69]|20)\b/i.test(html.replace(/<[^>]+>/g, ' '));
-        }
-        function verificationTitle(title, html) {
-            if (/cf-error-details/i.test(html) &&
-                /you have been blocked|why have i been blocked|error(?:\s+code)?[\s:]*10(?:0[69]|20)\b/i.test(html.replace(/<[^>]+>/g, ' '))) {
-                return false;
-            }
-            return /^(?:Just a moment(?:\.{3}|…)?\s*$|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(title.trim()) ||
-                (/cloudflare/i.test(html) && /^(?:请稍候|請稍候|请稍等|請稍等|しばらくお待ちください|잠시만 기다리세요|Un momento|Einen Moment|Один момент|لحظة واحدة)[\s.…!！]*$/i.test(title.trim()));
-        }
-        function activeGate(doc, selector, readySelector) {
-            const gates = [...doc.querySelectorAll(selector)];
-            if (gates.length === 0) return false;
-            if (!readySelector || !doc.querySelector(readySelector)) return true;
-            const view = doc.defaultView;
-            return gates.some(gate => {
-                if (gate.closest('[hidden]') || gate.style.display === 'none') return false;
-                if (view && typeof view.getComputedStyle === 'function') {
-                    const style = view.getComputedStyle(gate);
-                    if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) return false;
-                }
-                if (view && typeof gate.getClientRects === 'function') {
-                    const rects = gate.getClientRects();
-                    if (rects && rects.length === 0) return false;
-                }
-                return true;
-            });
         }
     """.trimIndent()
 
@@ -757,20 +655,13 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     private fun waitForMediaDocument(entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>) {
         val started = SystemClock.elapsedRealtime()
-        val deadline = visibleTime() + 25_000L
-        var awaitingConfirmation = false
+        val deadline = started + 22_000L
         var stableSince = 0L
         var stableGeneration = -1L
         fun poll() {
             if (closed || result.isDone) return
-            if (visibleTime() >= deadline) {
-                if (awaitingConfirmation) {
-                    entry.ready = false
-                    requireConfirmation(input, result, entry.documentStatus)
-                    return
-                }
+            if (SystemClock.elapsedRealtime() >= deadline) {
                 RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, entry.documentStatus)
-                entry.ready = false
                 result.complete("{\"error\":\"TIMEOUT\"}")
                 return
             }
@@ -780,26 +671,28 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
               const html = document.documentElement?.outerHTML || '';
               if (firewallBlocked(${entry.documentStatus}, html)) return 403;
               if (document.readyState !== 'complete' || !html.length) return false;
-              if (verificationTitle(document.title, html) || document.querySelector('#challenge-form,#cf-challenge-running') ||
+              if (verificationTitle(document.title) || document.querySelector('#challenge-form,#cf-challenge-running') ||
                   /(?:window\.)?_cf_chl_opt\s*=/i.test(html)) return 'confirm';
               return true;
             })()""") { raw ->
                 if (closed || result.isDone) return@evaluateJavascript
                 if (raw == "403" && generation == entry.generation) {
                     RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, 403)
-                    entry.ready = false
                     completeBlocked(input, result)
                     return@evaluateJavascript
                 }
                 val missingBootstrap = entry.documentStatus == 404 && entry.view.url == entry.documentRequest &&
                     entry.documentRequest == input.getString("origin").trimEnd('/') + "/robots.txt"
-                awaitingConfirmation = generation == entry.generation && entry.ready && raw == "\"confirm\""
-                if (generation == entry.generation && entry.ready && !awaitingConfirmation &&
-                    entry.documentStatus >= 400 && !missingBootstrap) {
+                if (generation == entry.generation && entry.ready &&
+                    (raw == "\"confirm\"" || (entry.documentStatus >= 400 && !missingBootstrap))) {
                     RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, entry.documentStatus)
-                    entry.ready = false
-                    result.complete(JSONObject().put("status", entry.documentStatus)
-                        .put("url", input.getString("url")).put("bodyBase64", "").toString())
+                    if (raw == "\"confirm\"") {
+                        requireConfirmation(input, result, entry.documentStatus)
+                    } else {
+                        entry.ready = false
+                        result.complete(JSONObject().put("status", entry.documentStatus)
+                            .put("url", input.getString("url")).put("bodyBase64", "").toString())
+                    }
                     return@evaluateJavascript
                 }
                 if (raw == "true" && generation == entry.generation && entry.ready) {
@@ -818,135 +711,39 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         poll()
     }
 
-    private fun readDocumentOrFetch(
-        entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>,
-        until: Long, stableGeneration: Long = -1L,
-    ) {
-        if (closed || result.isDone || entries[entry.key] !== entry) return
-        fun pending(stable: Long = -1L) {
-            if (visibleTime() >= until) {
-                result.complete(JSONObject().put("error", "RECEIVE_TIMEOUT").toString())
-                return
-            }
-            handler.postDelayed({ readDocumentOrFetch(entry, input, domains, result, until, stable) },
-                if (stable < 0) 250L else 500L)
-        }
-        if (entry.refreshing || backgroundSince != 0L) { pending(); return }
+    private fun readDocumentOrFetch(entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>) {
         fun fallback() = fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true), input.optBoolean("allowChallenge", true))
         if (!canReadDocument(input) || entry.documentConsumed || entry.documentRequest != input.optString("url") || !entry.ready) {
             fallback(); return
         }
         val generation = entry.generation
         val currentUrl = entry.view.url ?: run { fallback(); return }
-        val status = entry.documentStatuses[documentKey(currentUrl)] ?: entry.documentStatus
-        val conf = input.optJSONObject("confirmation")
-        val gate = conf?.optString("selector").orEmpty()
-        val readySelector = conf?.optString("readySelector").orEmpty()
+        val status = entry.documentStatus
+        val gate = input.optJSONObject("confirmation")?.optString("selector").orEmpty()
         val script = """(() => {
-            if (document.readyState !== 'complete') return 'LOADING';
-            if (document.contentType !== 'text/html') return null;
+            if (document.readyState !== 'complete' || document.contentType !== 'text/html') return null;
             $firewallCheck
             const html = document.documentElement?.outerHTML || '';
             if (firewallBlocked($status, html)) return 403;
             if (/(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                verificationTitle(document.title, html)) return 'CONFIRM';
+                verificationTitle(document.title)) return null;
             const gate = ${JSONObject.quote(gate)};
-            try {
-                const ready = ${JSONObject.quote(readySelector)};
-                if (gate && activeGate(document, gate, ready)) return 'GATE';
-                if ($status >= 200 && $status < 300 && ready && !document.querySelector(ready)) return 'LOADING';
-            } catch { return 'CONFIG'; }
+            if (gate && document.querySelector(gate)) return null;
             const bytes = new TextEncoder().encode(html);
-            if (bytes.length > 16777216) return 'LIMIT';
+            if (bytes.length > 16777216) return null;
             let raw = ''; for (let i=0; i<bytes.length; i+=32768) raw += String.fromCharCode(...bytes.subarray(i,i+32768));
-            return JSON.stringify({status:$status,url:location.href,headers:{'content-type':'text/html; charset=utf-8'},
-                _hiddenGate:!!(gate && document.querySelector(gate)),bodyBase64:btoa(raw)});
+            return JSON.stringify({status:$status,url:location.href,headers:{'content-type':'text/html; charset=utf-8'},bodyBase64:btoa(raw)});
         })()""".trimIndent()
         entry.view.evaluateJavascript(script) { raw ->
             if (result.isDone) return@evaluateJavascript
             if (raw == "403" && entry.generation == generation && entry.view.url == currentUrl) {
-                entry.ready = false
-                entry.documentConsumed = true
                 completeBlocked(input, result)
                 return@evaluateJavascript
             }
             val payload = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull()
-            if (generation != entry.generation || entry.view.url != currentUrl || entry.refreshing) {
-                pending()
-                return@evaluateJavascript
-            }
-            if (payload == "CONFIRM") {
-                AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
-                // Only observe the document already loading. Never submit or replay an action here.
-                if (visibleTime() < until) { pending(); return@evaluateJavascript }
-                entry.ready = false
-                entry.documentConsumed = true
-                requireConfirmation(input, result, status)
-                return@evaluateJavascript
-            }
-            if (payload == "GATE") {
-                val allowConfirmation = input.optBoolean("allowConfirmation", true)
-                val autoConf = conf?.takeIf { it.optJSONObject("auto") != null }
-                if (allowConfirmation && autoConf != null) {
-                    AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CONFIRM)
-                    val isMultiStage = autoConf.optJSONObject("auto")?.optJSONObject("questionnaire") != null
-                    val budget = (until - visibleTime()).coerceIn(8_000L, if (isMultiStage) 24_000L else 18_000L)
-                    runDeclarativeConfirmation(
-                        entry.view,
-                        currentUrl,
-                        autoConf,
-                        handler,
-                        { closed || result.isDone || entries[entry.key] !== entry },
-                        timeoutMs = budget,
-                        documentGeneration = {
-                            entry.generation.takeIf { entry.ready && !entry.refreshing && entry.documentStatus in 200..299 }
-                        },
-                        clock = ::visibleTime,
-                    ) { confirmed ->
-                        if (!closed && !result.isDone) {
-                            if (confirmed) {
-                                AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.READY)
-                                entry.documentConsumed = true
-                                fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = input.optBoolean("allowChallenge", true))
-                            } else {
-                                entry.ready = false
-                                entry.documentConsumed = true
-                                requireConfirmation(input, result, status)
-                            }
-                        }
-                    }
-                } else {
-                    entry.ready = false
-                    entry.documentConsumed = true
-                    requireConfirmation(input, result, status)
-                }
-                return@evaluateJavascript
-            }
-            if (payload == "LOADING") { pending(); return@evaluateJavascript }
-            if (entry.generation == generation && entry.view.url == currentUrl && (payload == "CONFIG" || payload == "LIMIT")) {
-                result.complete(JSONObject().put("error", payload).toString())
-                return@evaluateJavascript
-            }
             val value = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (entry.generation != generation || entry.view.url != currentUrl || value?.optString("url") != currentUrl) {
                 fallback(); return@evaluateJavascript
-            }
-            if (value.remove("_hiddenGate") == true && conf != null && !confirmationStateReady(entry.view, currentUrl, conf)) {
-                entry.ready = false
-                entry.documentConsumed = true
-                requireConfirmation(input, result, status)
-                return@evaluateJavascript
-            }
-            if (status == 403 || status == 503) {
-                // 首次顶层导航可能遇到瞬态 403/503 或仅靠响应头标记的挑战；复用同源文档执行一次 fetch 以读取响应头并尝试合法恢复。
-                entry.documentConsumed = true
-                fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true),
-                    input.optBoolean("allowChallenge", true), initialRecovery = true)
-                return@evaluateJavascript
-            }
-            if (status in 200..299 && stableGeneration != generation) {
-                pending(generation)
-                return@evaluateJavascript
             }
             entry.documentConsumed = true
             if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) runCatching {
@@ -964,7 +761,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         result: CompletableFuture<String>,
         allowConfirmation: Boolean,
         allowChallenge: Boolean = true,
-        initialRecovery: Boolean = false,
     ) {
         val token = UUID.randomUUID().toString()
         val credentials = input.optString("credentials", "include").let {
@@ -979,21 +775,10 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         } else null
 
         pending[token] = result
-        if (entry.mediaSession == null && (initialRecovery ||
-            (!allowChallenge && input.optBoolean("allowChallenge", true)) ||
-            (!allowConfirmation && input.optBoolean("allowConfirmation", true)))) {
-            AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.RETRY)
-        }
-        val requestGeneration = entry.generation
-        pendingTasks[token] = handleResponse@{ payload ->
+        pendingTasks[token] = { payload ->
             if (!closed && !result.isDone) {
-                if (entry.generation != requestGeneration || entries[entry.key] !== entry) {
-                    result.complete("{\"error\":\"CONNECTION\"}")
-                    return@handleResponse
-                }
                 val obj = runCatching { JSONObject(payload) }.getOrNull()
                 if (obj != null && obj.optBoolean("_needsChallenge") && allowChallenge) {
-                    AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
                     val target = input.optString("url")
                     val targetUri = runCatching { Uri.parse(target) }.getOrNull()
                     if (targetUri != null && targetUri.scheme.equals("https", true) && allowedHost(targetUri.host.orEmpty(), domains)) {
@@ -1013,8 +798,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                                   const html = document.documentElement?.outerHTML || '';
                                   if (firewallBlocked(${entry.documentStatus}, html)) return 403;
                                   const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                                    verificationTitle(document.title, html);
-                                  return document.readyState === 'complete' && html.length > 0 && !challenge;
+                                    verificationTitle(document.title);
+                                  return document.readyState === 'complete' && html.length > 200 && !challenge;
                                 })()""") { value ->
                                     if (closed || result.isDone) return@evaluateJavascript
                                     if (value == "403" && generation == entry.generation) {
@@ -1049,30 +834,18 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                             domains,
                             result,
                             {
-                                AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CONFIRM)
                                 runDeclarativeConfirmation(
                                     entry.view,
                                     gateUrl,
                                     confirmation,
                                     handler,
-                                    { closed || result.isDone || entries[entry.key] !== entry },
-                                    timeoutMs = 15_000L,
-                                    documentGeneration = {
-                                        entry.generation.takeIf { entry.ready && !entry.refreshing && entry.documentStatus in 200..299 }
-                                    },
-                                    clock = ::visibleTime,
+                                    { closed || result.isDone },
                                 ) { confirmed ->
                                     if (!closed && !result.isDone) {
-                                        if (confirmed) {
-                                            AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.READY)
-                                            fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
-                                        } else {
-                                            entry.ready = false
-                                            entry.documentConsumed = true
-                                            result.complete(JSONObject().put("status", obj.optInt("status", 200))
-                                                .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
-                                                .put("bodyBase64", "").put("confirmationRequired", true).toString())
-                                        }
+                                        if (confirmed) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
+                                        else result.complete(JSONObject().put("status", obj.optInt("status", 200))
+                                            .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
+                                            .put("bodyBase64", "").put("confirmationRequired", true).toString())
                                     }
                                 }
                             },
@@ -1088,16 +861,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                         fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
                     }
                 } else if (obj != null && obj.has("status")) {
-                    if ((!allowChallenge && input.optBoolean("allowChallenge", true)) ||
-                        (!allowConfirmation && input.optBoolean("allowConfirmation", true)) ||
-                        (initialRecovery && obj.optInt("status") in 200..299)) {
-                        obj.put("recoveryAttempted", true)
-                    }
-                    if (obj.remove("_hiddenGate") == true && confirmation != null &&
-                        !confirmationStateReady(entry.view, obj.optString("url"), confirmation)) {
-                        requireConfirmation(input, result, obj.optInt("status"))
-                        return@handleResponse
-                    }
                     if (credentials != "omit" && WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) {
                         val finalUrl = obj.optString("url")
                         if (finalUrl.startsWith("https://")) {
@@ -1125,7 +888,6 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
         val gateSelector = confirmation?.optString("selector").orEmpty()
         val payloadJson = JSONObject()
-            .put("readySelector", confirmation?.optString("readySelector"))
             .put("url", input.optString("url"))
             .put("method", input.optString("method", "GET"))
             .put("headers", input.optJSONObject("headers") ?: JSONObject())
@@ -1167,11 +929,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                   let offset = 0;
                   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
                   const ctype = (r.headers.get('content-type') || '').toLowerCase();
-                  const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"'\s]+)/i.exec(ctype)?.[1];
-                  let decoder;
-                  try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder(); }
                   const html = r.status === 403 || ctype.includes('text/html') ?
-                    decoder.decode(bytes.subarray(0, 65536)) : '';
+                    new TextDecoder().decode(bytes.subarray(0, 65536)) : '';
                   if (firewallBlocked(r.status, html)) {
                     bridge.finish(token, JSON.stringify({status:403,url:r.url,headers:{},bodyBase64:'',firewallBlocked:true}));
                     return;
@@ -1180,32 +939,25 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                   const title = isHtml && /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
                   const marked = r.headers.get('cf-mitigated') === 'challenge' ||
                     (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html));
+                  if ((title && verificationTitle(title)) || (marked && p.method !== 'GET')) {
+                    bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
+                    return;
+                  }
                   if (${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"} &&
                       marked) {
                     bridge.finish(token, JSON.stringify({_needsChallenge:true}));
                     return;
                   }
-                  if ((title && verificationTitle(title, html)) || marked) {
-                    bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
-                    return;
-                  }
-                  let hiddenGate = false;
-                  if (gateSelector && isHtml && bytes.length <= 2097152) {
-                    const doc = new DOMParser().parseFromString(decoder.decode(bytes), 'text/html');
-                    try {
-                      if (activeGate(doc, gateSelector, p.readySelector)) {
-                        bridge.finish(token, JSON.stringify({_needsConfirmation:true, url:r.url, status:r.status}));
-                        return;
-                      }
-                      hiddenGate = !!doc.querySelector(gateSelector);
-                    } catch {
-                      bridge.finish(token, JSON.stringify({error:'CONFIG'}));
+                  if (gateSelector && ctype.includes('text/html') && bytes.length <= 2097152) {
+                    const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/html');
+                    if (doc.querySelector(gateSelector)) {
+                      bridge.finish(token, JSON.stringify({_needsConfirmation:true, url:r.url, status:r.status}));
                       return;
                     }
                   }
                   let raw = '';
                   for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
-                  bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),_hiddenGate:hiddenGate,bodyBase64:btoa(raw)}));
+                  bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),bodyBase64:btoa(raw)}));
                 }).catch(e => bridge.finish(token, JSON.stringify({error:e?.name === 'AbortError' ? 'RECEIVE_TIMEOUT' : e?.message === 'LIMIT' ? 'LIMIT' : 'NETWORK'})))
                   .finally(() => { requests.delete(token); clearTimeout(timer); });
                 return 'PENDING';
@@ -1309,7 +1061,6 @@ internal fun VideoReader(store: ProgressStore, work: LibraryWork, chapter: Offli
     }
 }
 
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineChapter,prefs:ReaderPreferences,
                          select:(String)->Unit,back:()->Unit,description:String,displayMode:VideoDisplay,
@@ -1364,7 +1115,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     }
     var saveError by remember { mutableStateOf(false) }
     var menu by rememberSaveable { mutableStateOf<String?>(null) }
-    var previewSeconds by remember { mutableStateOf<Long?>(null) }
+    var preview by remember { mutableStateOf<Long?>(null) }
     var webPosition by rememberSaveable { mutableStateOf<Double?>(null) }
     var webPaused by rememberSaveable { mutableStateOf(true) }
     val audio=remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
@@ -1503,11 +1254,10 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     acquired = AndroidSources.get(context, prefs.proxy).videoLines(work.source, work.workId, chapter.id, request)
                 }
                 val available = acquired!!.options()
-                val restored = restoredVideoLine(available, options.getOrNull(line), line)
                 web = acquired.webPlayback()
                 options = available
                 lines = acquired
-                line = restored
+                line = if (available.isEmpty()) -1 else available.indexOfFirst { it.preferred }.coerceAtLeast(0)
             }
             awaitCancellation()
         } catch (cancel: CancellationException) { throw cancel }
@@ -1539,14 +1289,12 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         var route: PlaybackSession? = null
         try {
             if(file!=null) {
-                player.awaitVideoSurface()
                 player.setMediaSource(offlineMediaSource(context,file),resume)
             } else {
                 val uri=withContext(Dispatchers.IO) {
                     route = available!!.play(line, request)
                     Uri.parse(route.localUrl())
                 }
-                player.awaitVideoSurface()
                 playingRoute = route
                 player.setMediaItem(MediaItem.fromUri(uri), resume)
             }
@@ -1580,24 +1328,26 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             Modifier.fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
-            ParkBackButton(prefs) { leave(back) }
-            Box(Modifier.weight(1f)) {
-                RemoteText(work.title, translation.enabled(prefs), prefs, MaterialTheme.typography.titleLarge.copy(
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Serif,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), maxLines = 1)
+            IconButton(onClick = { leave(back) }) { Icon(painterResource(R.drawable.back_action), prefs.tr("返回")) }
+            Box(Modifier.weight(1f).padding(start = 16.dp)) {
+                RemoteText(work.title, translation.enabled(prefs), prefs, MaterialTheme.typography.titleLarge, maxLines = 1)
             }
             PageTranslationAction(prefs, translation, true) { translation = it }
-            queue?.let { ParkTool(it.label, onClick = it.open) }
+            queue?.let { TextButton(onClick = it.open) { Text(it.label) } }
             IconButton(onClick = {
                 webPosition = null
                 webPaused = true
                 attempt++
             }) { Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新")) }
-        } else if (!fullscreen) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        } else if (!fullscreen && queue == null) Row {
+            TextButton(onClick = { leave(back) }) { Text(prefs.tr("返回")) }
+            Text(chapter.title, Modifier.padding(12.dp), maxLines = 1)
+        } else if (!fullscreen && queue != null) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            ParkBackButton(prefs) { leave(back) }
-            ParkBarTitle(chapter.title)
-            queue?.let { ParkTool(it.label, onClick = it.open) }
+            IconButton(onClick = { leave(back) }) { Icon(painterResource(R.drawable.back_action), prefs.tr("返回")) }
+            Text(chapter.title, Modifier.weight(1f).padding(start = 20.dp), maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = queue.open) { Text(queue.label) }
         }
         if (error == null && webTarget != null) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -1636,7 +1386,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         size.width > 0 && size.width * size.pixelWidthHeightRatio < size.height -> VideoDisplay.Portrait
                         else -> VideoDisplay.Landscape
                     })
-                }, { controlsVisible = it }) { ms -> previewSeconds = ms?.div(1000L) } },
+                }, { controlsVisible = it }) { ms -> preview = ms } },
                     update = { it.updateFullscreen(fullscreen) }, onRelease = { it.detach() }, modifier = Modifier.fillMaxSize())
                 if (controlsVisible) {
                     val landscape = displayMode == VideoDisplay.Landscape
@@ -1649,7 +1399,8 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         Text(queue.label)
                     }
                 }
-                previewSeconds?.let { seconds ->
+                preview?.let { ms ->
+                    val seconds = ms / 1000
                     Text("%d:%02d".format(seconds / 60, seconds % 60),
                         Modifier.align(androidx.compose.ui.Alignment.Center), style = MaterialTheme.typography.titleLarge)
                 }
@@ -1703,15 +1454,12 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     }) }
                 }
             }
-            if (lines != null && options.size > 1) Box {
+            if (options.size > 1) Box {
                 TextButton(onClick = { menu = "quality" }) { Text(options.getOrNull(line)?.label ?: prefs.tr("清晰度")) }
                 DropdownMenu(menu == "quality", { menu = null }) {
                     options.forEachIndexed { index, option -> DropdownMenuItem(text = { Text(option.label) }, onClick = {
                         menu = null
                         if (index != line) {
-                            error = null
-                            needsConfirmation = false
-                            requestedPage = null
                             if (ready) resume = player.currentPosition
                             wantedPlay = player.playWhenReady
                             save()

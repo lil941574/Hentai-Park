@@ -1,4 +1,3 @@
-import { uuid } from './uuid.js';
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, request } from './api.js';
@@ -391,9 +390,6 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       )}
       <details>
         <summary>{t('AI 创作')}</summary>
-        <p>{t('生成时，创作要求和编辑中的内容会发送给 {host}。', {
-          host: connection ? new URL(connection.endpoint).host : t('你配置的 AI 服务'),
-        })}</p>
         <TavernConnectionEditor
           settings={{ maxTokens: 4096, contextTokens: 32768, temperature: 0.7 }}
           onSelect={setConnection}
@@ -610,7 +606,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
               insertion_order: 100,
             };
             if (Array.isArray(book.entries)) book.entries.push(entry);
-            else (book.entries as Row)[uuid()] = entry;
+            else (book.entries as Row)[crypto.randomUUID()] = entry;
             return next;
           })
         }

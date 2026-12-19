@@ -25,9 +25,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun CoverPicture(bitmap: Bitmap, title: String, blurRadius: Dp) {
     if (blurRadius == 0.dp || Build.VERSION.SDK_INT >= 31) {
-        val image = remember(bitmap) { bitmap.asImageBitmap() }
-        val frame = Modifier.fillMaxSize()
-        Image(image, title, if (blurRadius == 0.dp) frame else frame.blur(blurRadius), contentScale = ContentScale.Fit)
+        Image(bitmap.asImageBitmap(), title, Modifier.fillMaxSize().blur(blurRadius), contentScale = ContentScale.Fit)
         return
     }
     var size by remember { mutableStateOf(IntSize.Zero) }

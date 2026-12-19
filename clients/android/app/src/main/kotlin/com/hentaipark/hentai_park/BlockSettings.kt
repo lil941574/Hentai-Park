@@ -7,9 +7,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -106,10 +103,6 @@ internal fun BlockSettings(prefs: ReaderPreferences, enabled: Boolean, save: (JS
         }
         var expanded by remember(id) { mutableStateOf(false) }
         ListItem(headlineContent = { Text(prefs.tr(preset.getString("name"))) },
-            leadingContent = {
-                Icon(painterResource(R.drawable.dropdown_arrow), null,
-                    Modifier.size(20.dp).rotate(if (expanded) 180f else 0f))
-            },
             trailingContent = { Switch(config.optBoolean("on"), enabled = enabled, onCheckedChange = {
                 update(config.copyObject().put("on", it))
             }) }, modifier = Modifier.clickable { expanded = !expanded })
@@ -121,7 +114,7 @@ internal fun BlockSettings(prefs: ReaderPreferences, enabled: Boolean, save: (JS
                 }
             }
             var confirmingReset by remember(id) { mutableStateOf(false) }
-            ParkTool(prefs.tr("恢复默认标签"), R.drawable.restore_order, enabled) { confirmingReset = true }
+            TextButton(enabled = enabled, onClick = { confirmingReset = true }) { Text(prefs.tr("恢复默认标签")) }
             if (confirmingReset) {
                 AlertDialog(onDismissRequest = { confirmingReset = false },
                     title = { Text(prefs.tr("恢复默认标签")) },
@@ -163,7 +156,7 @@ private fun RuleList(prefs: ReaderPreferences, enabled: Boolean, entries: List<S
         }
         return emptyList()
     }
-    ParkTool(prefs.tr("添加"), R.drawable.add_action, enabled) { edit = "" }
+    OutlinedButton(enabled = enabled, onClick = { edit = "" }) { Text(prefs.tr("添加")) }
     for (entry in entries) ListItem(headlineContent = { Text(entry) },
         supportingContent = { Text(prefs.tr("{count} 个多语言别名", mapOf("count" to words(entry).size.toString()))) },
         trailingContent = { TextButton(enabled = enabled, onClick = {

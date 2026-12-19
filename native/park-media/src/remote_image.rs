@@ -315,8 +315,7 @@ impl RemoteImages {
                 }
                 let resolved = match resolve(retry, token) {
                     Ok(v) => v,
-                    Err(e @ (Error::Cancelled | Error::ConfirmationRequired | Error::FirewallBlocked
-                        | Error::Limit | Error::Storage)) => return Err(e),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(e) => {
                         last = e;
                         continue;
